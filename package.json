@@ -7,11 +7,11 @@
     "dev": "vite",
     "build": "vite build",
     "start": "node server.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test"
   },
   "dependencies": {
     "@huggingface/transformers": "^3.8.1",
-    "cors": "^2.8.5",
     "express": "^5.1.0",
     "lucide-react": "^0.544.0",
     "react": "^19.1.1",
@@ -19,7 +19,6 @@
     "three": "^0.180.0"
   },
   "devDependencies": {
-    "@types/cors": "^2.8.5",
     "@types/express": "^5.0.3",
     "@types/node": "^22.18.0",
     "@types/react": "^19.1.12",

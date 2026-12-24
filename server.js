@@ -1,7 +1,15 @@
 import express from 'express';
-import cors from 'cors';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  MAX_BODY_BYTES,
+  assertImageAllowed,
+  isAllowedOrigin,
+  requireParsedReply,
+  resolveCustomBaseUrl,
+  sanitizeExistingObjects,
+  sanitizeKnownNames,
+} from './shared/vlmGuards.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -637,9 +645,17 @@ function normalizeLivePayload(parsed, provider, model) {
   return payload;
 }
 
+// Cloud Run sets K_SERVICE; otherwise the server is only reachable from this machine
+const IS_PUBLIC = Boolean(process.env.K_SERVICE);
+
 const app = express();
-app.use(cors());
-app.use(express.json({ limit: '25mb' }));
+app.use('/api', (req, res, next) => {
+  if (!isAllowedOrigin(req.get('origin'), req.get('host'), process.env.ALLOWED_ORIGINS)) {
+    return res.status(403).json({ error: '不允许跨站调用该接口' });
+  }
+  next();
+});
+app.use(express.json({ limit: MAX_BODY_BYTES }));
 
 app.get('/api/health', (_req, res) => {
   const hasLocalEnvKey = Boolean(process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY);
@@ -688,39 +704,41 @@ app.post('/api/vlm-identify', async (req, res) => {
       });
     }
 
-    const { mimeType, cleanBase64, dataUri } = parseImageInput(imageInput);
-    if (!cleanBase64) {
-      return res.status(400).json({ error: '图像 Base64 数据为空' });
-    }
+    const image = parseImageInput(imageInput);
+    assertImageAllowed(image);
+    const { mimeType, cleanBase64, dataUri } = image;
 
-    let effectiveProvider = rawProvider;
+    let effectiveProvider = rawProvider === 'gemini' ? 'gemini' : 'openai';
     let effectiveKey = typeof apiKey === 'string' ? apiKey.trim() : '';
-    let effectiveBaseUrl = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+    let effectiveBaseUrl = '';
     let effectiveModel = typeof model === 'string' ? model.trim() : '';
 
-    if (effectiveProvider === 'builtin' || !effectiveKey) {
+    if (rawProvider === 'builtin' || !effectiveKey) {
+      // The server's own key only ever goes to the endpoint and model configured on the server.
+      // Request fields must never influence where it is sent.
       if (process.env.GEMINI_API_KEY) {
         effectiveProvider = 'gemini';
         effectiveKey = process.env.GEMINI_API_KEY.trim();
-        effectiveModel = effectiveModel && !effectiveModel.startsWith('@cf/')
-          ? effectiveModel
-          : process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+        effectiveModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
       } else if (process.env.OPENAI_API_KEY) {
         effectiveProvider = 'openai';
         effectiveKey = process.env.OPENAI_API_KEY.trim();
-        effectiveBaseUrl = effectiveBaseUrl || process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
-        effectiveModel = effectiveModel && !effectiveModel.startsWith('@cf/')
-          ? effectiveModel
-          : process.env.OPENAI_MODEL || 'gpt-4o-mini';
+        effectiveBaseUrl = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
+        effectiveModel = process.env.OPENAI_MODEL || 'gpt-4o-mini';
       } else {
         return res.status(503).json({
           error:
             '本地 Express 开发服务未连接 Cloudflare Workers AI（env.AI 仅在线上 Cloudflare Workers 可用）。请部署后直接使用内置云端视觉模型，或在本地设置 GEMINI_API_KEY / OPENAI_API_KEY 环境变量，或在 VLM 设置中填写自定义 API Key。',
         });
       }
+    } else if (effectiveProvider === 'openai') {
+      effectiveBaseUrl = resolveCustomBaseUrl(baseUrl, { allowPrivate: !IS_PUBLIC });
     }
 
-    const prompt = mode === 'live' ? buildLivePrompt(knownObjects) : buildBatchPrompt(existingObjects);
+    const prompt =
+      mode === 'live'
+        ? buildLivePrompt(sanitizeKnownNames(knownObjects))
+        : buildBatchPrompt(sanitizeExistingObjects(existingObjects));
     let rawText = '';
     let usedModel = effectiveModel;
 
@@ -759,12 +777,12 @@ app.post('/api/vlm-identify', async (req, res) => {
       const data = await response.json();
       rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
     } else {
-      const endpoint =
-        (effectiveBaseUrl || 'https://api.openai.com/v1').replace(/\/$/, '') + '/chat/completions';
+      const endpoint = effectiveBaseUrl.replace(/\/+$/, '') + '/chat/completions';
       usedModel = effectiveModel || 'gpt-4o-mini';
 
       const response = await fetch(endpoint, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${effectiveKey}`,
@@ -787,7 +805,7 @@ app.post('/api/vlm-identify', async (req, res) => {
 
       if (!response.ok) {
         const errText = await response.text();
-        return res.status(response.status).json({
+        return res.status(response.status >= 400 ? response.status : 502).json({
           error: `VLM API 返回错误 (${response.status}): ${errText.slice(0, 300)}`,
         });
       }
@@ -795,14 +813,15 @@ app.post('/api/vlm-identify', async (req, res) => {
       rawText = data?.choices?.[0]?.message?.content || '';
     }
 
-    const parsed = extractJsonObject(rawText);
+    const parsed = requireParsedReply(extractJsonObject(rawText));
     if (mode === 'live') {
       return res.json(normalizeLivePayload(parsed, effectiveProvider, usedModel));
     }
     return res.json(normalizeBatchPayload(parsed, effectiveProvider, usedModel));
   } catch (err) {
     console.error('VLM identify error:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : 'VLM 请求失败' });
+    const status = Number.isInteger(err?.status) ? err.status : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'VLM 请求失败' });
   }
 });
 
@@ -814,7 +833,7 @@ app.get('/{*splat}', (_req, res) => {
 });
 
 const PORT = Number(process.env.PORT) || 8080;
-const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+const HOST = IS_PUBLIC ? '0.0.0.0' : '127.0.0.1';
 
 app.listen(PORT, HOST, () => {
   console.log(`RoomMap 3D server listening on http://localhost:${PORT}`);

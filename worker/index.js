@@ -1,3 +1,14 @@
+import {
+  HttpError,
+  MAX_BODY_BYTES,
+  assertImageAllowed,
+  isAllowedOrigin,
+  requireParsedReply,
+  resolveCustomBaseUrl,
+  sanitizeExistingObjects,
+  sanitizeKnownNames,
+} from '../shared/vlmGuards.js';
+
 const DEFAULT_BUILTIN_MODEL = '@cf/google/gemma-4-26b-a4b-it';
 const FALLBACK_BUILTIN_MODEL = '@cf/mistralai/mistral-small-3.1-24b-instruct';
 
@@ -160,17 +171,21 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
-};
+function jsonResponse(data, status = 200, headers = {}) {
+  return Response.json(data, { status, headers });
+}
 
-function jsonResponse(data, status = 200) {
-  return Response.json(data, {
-    status,
-    headers: CORS_HEADERS,
-  });
+async function readJsonBody(request) {
+  if (Number(request.headers.get('Content-Length')) > MAX_BODY_BYTES) {
+    throw new HttpError(413, '请求体过大');
+  }
+  const text = await request.text();
+  if (text.length > MAX_BODY_BYTES) throw new HttpError(413, '请求体过大');
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, '请求体不是合法 JSON');
+  }
 }
 
 function isExcludedArchitecturalItem(name, rawCategory) {
@@ -738,20 +753,13 @@ async function runWorkersAiModel(env, modelId, prompt, dataUri, mode) {
   return extractWorkersAiText(aiResp);
 }
 
-async function runBuiltinWorkersAi(env, requestedModel, prompt, dataUri, mode) {
-  const primaryModel =
-    typeof requestedModel === 'string' && /^@(cf|hf)\//.test(requestedModel.trim())
-      ? requestedModel.trim()
-      : DEFAULT_BUILTIN_MODEL;
-
-  const candidates =
-    primaryModel === FALLBACK_BUILTIN_MODEL
-      ? [primaryModel]
-      : [primaryModel, FALLBACK_BUILTIN_MODEL];
+// The model is fixed server-side: callers must not be able to pick what the owner pays for.
+async function runBuiltinWorkersAi(env, prompt, dataUri, mode) {
+  const candidates = [DEFAULT_BUILTIN_MODEL, FALLBACK_BUILTIN_MODEL];
 
   let lastError = null;
   let lastRawText = '';
-  let usedModel = primaryModel;
+  let usedModel = DEFAULT_BUILTIN_MODEL;
 
   for (const modelId of candidates) {
     usedModel = modelId;
@@ -828,15 +836,12 @@ async function runGeminiVlm({ apiKey, model, prompt, mimeType, cleanBase64, mode
 }
 
 async function runOpenAiCompatibleVlm({ apiKey, baseUrl, model, prompt, dataUri, mode }) {
-  const endpoint =
-    (typeof baseUrl === 'string' && baseUrl.trim() ? baseUrl.trim() : 'https://api.openai.com/v1').replace(
-      /\/$/,
-      ''
-    ) + '/chat/completions';
+  const endpoint = `${resolveCustomBaseUrl(baseUrl)}/chat/completions`;
   const targetModel = (typeof model === 'string' && model.trim()) || 'gpt-4o-mini';
 
   const resp = await fetch(endpoint, {
     method: 'POST',
+    redirect: 'manual',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
@@ -909,10 +914,14 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    if (
+      url.pathname.startsWith('/api/') &&
+      !isAllowedOrigin(request.headers.get('Origin'), url.host, env.ALLOWED_ORIGINS)
+    ) {
+      return jsonResponse({ error: '不允许跨站调用该接口' }, 403);
+    }
+
     if (url.pathname === '/api/health') {
-      if (request.method === 'OPTIONS') {
-        return new Response(null, { status: 204, headers: CORS_HEADERS });
-      }
       return jsonResponse({
         status: 'ok',
         service: 'roommap-3d',
@@ -924,16 +933,21 @@ export default {
     }
 
     if (url.pathname === '/api/vlm-identify') {
-      if (request.method === 'OPTIONS') {
-        return new Response(null, { status: 204, headers: CORS_HEADERS });
-      }
-
       if (request.method !== 'POST') {
         return jsonResponse({ error: 'Method Not Allowed' }, 405);
       }
 
       try {
-        const body = await request.json();
+        if (env.VLM_RATE_LIMITER) {
+          const { success } = await env.VLM_RATE_LIMITER.limit({
+            key: request.headers.get('CF-Connecting-IP') || 'unknown',
+          });
+          if (!success) {
+            return jsonResponse({ error: '识别请求过于频繁，请稍后再试' }, 429, { 'Retry-After': '60' });
+          }
+        }
+
+        const body = await readJsonBody(request);
         const {
           mode: rawMode = 'batch',
           provider: rawProvider = 'builtin',
@@ -965,12 +979,14 @@ export default {
           );
         }
 
-        const { mimeType, cleanBase64, dataUri } = parseImageInput(imageInput);
-        if (!cleanBase64) {
-          return jsonResponse({ error: '图像 Base64 数据为空' }, 400);
-        }
+        const image = parseImageInput(imageInput);
+        assertImageAllowed(image);
+        const { mimeType, cleanBase64, dataUri } = image;
 
-        const prompt = mode === 'live' ? buildLivePrompt(knownObjects) : buildBatchPrompt(existingObjects);
+        const prompt =
+          mode === 'live'
+            ? buildLivePrompt(sanitizeKnownNames(knownObjects))
+            : buildBatchPrompt(sanitizeExistingObjects(existingObjects));
 
         let parsed = null;
         let usedModel = DEFAULT_BUILTIN_MODEL;
@@ -982,7 +998,7 @@ export default {
               503
             );
           }
-          const builtinResult = await runBuiltinWorkersAi(env, model, prompt, dataUri, mode);
+          const builtinResult = await runBuiltinWorkersAi(env, prompt, dataUri, mode);
           parsed = builtinResult.parsed;
           usedModel = builtinResult.model;
         } else if (effectiveProvider === 'gemini') {
@@ -1009,6 +1025,7 @@ export default {
           parsed = extractJsonObject(oaResult.rawText);
         }
 
+        requireParsedReply(parsed);
         if (mode === 'live') {
           return jsonResponse(normalizeLivePayload(parsed, effectiveProvider, usedModel));
         }

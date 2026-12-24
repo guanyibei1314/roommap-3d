@@ -99,6 +99,7 @@ bun run dev
 
 # 类型检查与生产构建
 bun run typecheck
+bun run test
 bun run build
 
 # 启动本地 Node 服务（默认 http://localhost:8080）
@@ -106,6 +107,8 @@ bun run start
 ```
 
 > 本地 Node 服务可通过环境变量 `GEMINI_API_KEY` 或 `OPENAI_API_KEY`（或在页面「设置 → 自定义接口」中填写）启用云端 VLM；部署到 Cloudflare Workers 后则自动使用内置 Workers AI，无需任何密钥。
+>
+> `/api` 接口只接受本站页面的浏览器请求；如需从其他域名的页面调用，用环境变量 `ALLOWED_ORIGINS`（逗号分隔）放行。
 
 #### 2. 部署到 Cloudflare Workers
 
@@ -164,6 +167,7 @@ bun run dev
 
 # Type-check and build for production
 bun run typecheck
+bun run test
 bun run build
 
 # Run local Express server (http://localhost:8080)
@@ -171,6 +175,8 @@ bun run start
 ```
 
 > For local Node usage, set `GEMINI_API_KEY` or `OPENAI_API_KEY` (or configure a custom provider in the Settings modal). When deployed on Cloudflare Workers, the built-in Workers AI binding works automatically with zero configuration.
+>
+> The `/api` endpoints only accept browser requests from the app's own pages. Set `ALLOWED_ORIGINS` (comma-separated) to allow other sites.
 
 #### 2. Deploy to Cloudflare Workers
 
