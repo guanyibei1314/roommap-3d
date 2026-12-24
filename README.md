@@ -32,7 +32,7 @@
 
 ### 核心特性
 
-- **实时边走边建图（Live Mapping）**：直接调用手机后置摄像头与陀螺仪/加速度计，移动镜头即可实时看到真彩点云、拟合墙体与识别出的家具白模同步生长；无摄像头设备也可一键切换内置 **3D 虚拟卧室模拟流** 体验完整链路。
+- **实时边走边建图（Live Mapping）**：直接调用手机后置摄像头与方向传感器（没有陀螺仪时改用画面位移推算朝向），深度推理在后台线程进行，移动镜头即可实时看到真彩点云、拟合墙体与识别出的家具白模同步生长；无摄像头设备也可一键切换内置 **3D 虚拟卧室模拟流** 体验完整链路。
 - **内置免配置云端视觉大模型**：后端基于 **Cloudflare Workers AI**（默认 `@cf/google/gemma-4-26b-a4b-it`，自动回退 `@cf/mistralai/mistral-small-3.1-24b-instruct`），开箱即用无需填写 API Key；同时保留可选的自定义 Gemini / OpenAI 兼容接口配置。
 - **清晰的 3D 体素融合点云**：
   - 端侧后台自动加载 **Depth Anything V2 Small (q8)** 估计深度。离线/弱网环境回退至平面几何光流 DfM，此模式只能把画面贴到默认尺寸的房间上，**不能测量尺寸**。
@@ -40,7 +40,8 @@
   - 4.5cm 空间哈希体素网格（`VoxelPointCloud`）实时去重均值融合，并剔除孤立悬浮噪点。
   - GPU 着色器支持**随视角动态切开前墙**，旋转任意角度都不会遮挡室内视野。
 - **建筑级参数化白模与空间距离感**：
-  - 扫描结束后用全部深度帧联合求解房间长宽高（以约 1.35 m 的手持高度为尺度基准），并标注误差范围；测不准或无法测量时会明确提示，可随时输入实际尺寸校准。竖屏、原地转满一圈效果最好。
+  - 转满一圈后即开始用全部深度帧联合求解房间长宽高（以约 1.35 m 的手持高度为尺度基准），并标注误差范围；测不准或无法测量时会明确提示，可随时输入实际尺寸校准。竖屏、原地转满一圈效果最好。
+  - 每个方向自动挑最清晰的一张送云端识别；同一件家具在多张画面里的结果按方位合并、投票命名，只出现一次且被其他画面否定的误报会被剔除。识别出的家具还用来区分柜子和墙面，提高尺寸测量的稳定性。
   - 融合云端 VLM 输出的估算距离（`distanceM`）、摆放关系（靠墙 / 墙角 / 桌面 / 中央）与真实尺寸，自动屏蔽窗户/挂画/地毯等非家具误建，并将家具按旋转后真实尺寸贴墙对齐、防碰撞穿模。
   - 三点建筑泥塑布光、墙厚与踢脚线、柔和落地接触阴影、随视角动态切墙、外圈 **宽 / 深 / 高** 3D 尺规、地面虚线距离尺，以及 **透视 / 俯视 / 内景** 一键视角切换。
 - **多模式输入与多格式导出**：除实时建图外，还支持上传扫房视频、现场引导拍照与多图拼建；扫描结果本地持久化存储在 IndexedDB，支持搜索定位、重命名、空间两点测距，以及导出 **`.GLB` / `.PLY` / `.JSON`**。
@@ -63,6 +64,7 @@
 ├── wrangler.jsonc                    # Cloudflare Workers + AI + Assets 部署配置
 ├── worker/index.js                   # Cloudflare Worker（Workers AI 空间 VLM + 静态资源服务）
 ├── server.js                         # 本地开发 / Node.js Express 服务端
+├── shared/                           # Worker 与 Node 服务共用：识别提示词与结果解析、访问保护、模型文件代理
 ├── scripts/blind-test.mjs            # Playwright 桌面 + 移动端多场景盲测脚本
 └── src/
     ├── App.tsx                       # 主工作台（双视图、回放、测距、导出、本地记录）
@@ -76,7 +78,12 @@
     │   └── VlmSettingsModal.tsx      # 内置免配置 VLM 与高级自定义接口设置
     └── engine/
         ├── liveMapper.ts             # LiveRoomMapper 实时增量建图引擎
-        ├── visionAI.ts               # Depth Anything V2 推理、平面光流 DfM 与飞点掩码
+        ├── recognition.ts            # 单张画面的云端家具识别
+        ├── objectFusion.ts           # 多张画面的识别结果合并、投票与误报剔除
+        ├── inference.ts              # 后台推理线程的调用端（inferenceWorker.ts 为线程本体）
+        ├── deviceOrientation.ts      # 方向传感器换算与按拍摄时刻对齐
+        ├── reconstruct.ts            # 视频 / 照片上传的整体重建流程
+        ├── visionAI.ts               # 逐帧深度与光流处理、平面光流 DfM 与飞点掩码
         ├── voxelCloud.ts             # 3D 空间哈希体素点云融合与离群点过滤
         ├── roomFitter.ts             # 点云融合、尺寸校准、靠墙对齐、去重与碰撞分离
         ├── roomSolver.ts             # 多帧视差联合求解房间长宽高
@@ -109,6 +116,8 @@ bun run start
 
 > 本地 Node 服务可通过环境变量 `GEMINI_API_KEY` 或 `OPENAI_API_KEY`（或在页面「设置 → 自定义接口」中填写）启用云端 VLM；部署到 Cloudflare Workers 后则自动使用内置 Workers AI，无需任何密钥。
 >
+> 端侧模型文件经本站 `/hf/` 路径从 Hugging Face 转发（仅限应用用到的文件），手机无法直连 Hugging Face 时也能加载。
+>
 > `/api` 接口只接受本站页面的浏览器请求；如需从其他域名的页面调用，用环境变量 `ALLOWED_ORIGINS`（逗号分隔）放行。
 
 #### 2. 部署到 Cloudflare Workers
@@ -132,7 +141,7 @@ npx wrangler deploy
 
 ### Key Features
 
-- **Real-Time Live Mapping**: Captures rear camera frames together with `DeviceOrientation` / `DeviceMotion` sensors so you watch the colored point cloud, fitted walls, and recognized furniture grow live while panning or walking. Includes a built-in **3D-rendered virtual bedroom simulator** for desktop or camera-less testing.
+- **Real-Time Live Mapping**: Captures rear camera frames together with the orientation sensor (or the image motion on phones without a gyroscope) and runs depth estimation in a background thread, so you watch the colored point cloud, fitted walls, and recognized furniture grow live while panning or walking. Includes a built-in **3D-rendered virtual bedroom simulator** for desktop or camera-less testing.
 - **Zero-Config Built-in Cloud VLM**: Powered out of the box by **Cloudflare Workers AI** (`@cf/google/gemma-4-26b-a4b-it` with automatic fallback to `@cf/mistralai/mistral-small-3.1-24b-instruct`)—no API keys required. Optional custom Gemini and OpenAI-compatible endpoints remain available under Advanced Settings.
 - **Clean 3D Voxel-Fused Point Cloud**:
   - Automatically loads **Depth Anything V2 Small (q8)** in the background for depth. Offline or on constrained networks it falls back to planar optical-flow DfM, which only projects the images onto a default-sized room and **cannot measure its size**.
@@ -140,7 +149,8 @@ npx wrangler deploy
   - 4.5 cm spatial hash voxel grid (`VoxelPointCloud`) averages repeated observations and prunes isolated outlier noise.
   - Custom GPU vertex shader dynamically **cuts away camera-facing front walls** so the room interior stays unobstructed from any orbit angle.
 - **Architectural White Model with Spatial Depth & Scale**:
-  - When a scan ends, all depth frames are solved jointly for the room's width, depth and height (scaled by an assumed ~1.35 m hand-held camera height) with an error range. Unreliable or unmeasured sizes are labelled, and you can enter tape-measured values at any time. Works best in portrait orientation, turning a full circle on the spot.
+  - Once you have turned full circle, all depth frames are solved jointly for the room's width, depth and height (scaled by an assumed ~1.35 m hand-held camera height) with an error range. Unreliable or unmeasured sizes are labelled, and you can enter tape-measured values at any time. Works best in portrait orientation, turning a full circle on the spot.
+  - Sends the sharpest picture of every direction for recognition, then merges the sightings of each object by bearing, votes on its name, and drops one-off reports that other pictures contradict. Recognized furniture also helps tell wardrobes from walls when measuring the room.
   - Fuses VLM spatial priors (`distanceM`, `placement`, realistic object dimensions), filters out non-furniture architectural elements (windows, wall art, rugs, curtains), snaps wall-backed furniture flush against walls with inward orientation, and resolves floor AABB collisions.
   - 3-point clay studio lighting, wall thickness & baseboards, grounded soft contact shadows, dynamic camera-facing wall cutaway, outer **Width / Depth / Height** 3D rulers, dashed floor distance lines, and one-tap **Iso / Top-Down / Interior** camera presets.
 - **Flexible Capture & Export**: Also supports scanning from recorded room videos, guided gyro photo capture, and multi-photo reconstruction. Persists scans locally in IndexedDB with semantic search, object renaming, 3D point-to-point distance measurement, and **`.GLB` / `.PLY` / `.JSON`** export.
@@ -176,6 +186,8 @@ bun run start
 ```
 
 > For local Node usage, set `GEMINI_API_KEY` or `OPENAI_API_KEY` (or configure a custom provider in the Settings modal). When deployed on Cloudflare Workers, the built-in Workers AI binding works automatically with zero configuration.
+>
+> Model files are relayed from Hugging Face through the app's own `/hf/` path (only the files the app uses), so phones that cannot reach Hugging Face can still load them.
 >
 > The `/api` endpoints only accept browser requests from the app's own pages. Set `ALLOWED_ORIGINS` (comma-separated) to allow other sites.
 

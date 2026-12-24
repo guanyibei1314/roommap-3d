@@ -28,6 +28,7 @@ export class VoxelPointCloud {
   private frames: Uint16Array;
   private keys: Int32Array;
   private count = 0;
+  private skipBeforePrune = 0;
 
   constructor(voxelSize = 0.045, maxVoxels = 52000) {
     this.voxelSize = Math.max(0.015, voxelSize);
@@ -49,6 +50,7 @@ export class VoxelPointCloud {
   public clear(): void {
     this.map.clear();
     this.count = 0;
+    this.skipBeforePrune = 0;
   }
 
   /**
@@ -114,7 +116,14 @@ export class VoxelPointCloud {
     }
 
     if (this.count >= this.maxVoxels) {
+      // Pruning walks the whole grid. When it cannot free much, running it for every new
+      // point would stall the live view, so skip points for a while instead.
+      if (this.skipBeforePrune > 0) {
+        this.skipBeforePrune--;
+        return;
+      }
       this.pruneSparseVoxels();
+      if (this.count > this.maxVoxels * 0.9) this.skipBeforePrune = this.maxVoxels;
       if (this.count >= this.maxVoxels) return;
     }
 

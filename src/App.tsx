@@ -280,6 +280,7 @@ export function App() {
             selectedObjectId={selectedObjectId}
             onSelectObject={(id) => setSelectedObjectId(id)}
             measureMode={measureMode}
+            paused={liveScanOpen}
           />
 
           {/* FLOATING BOTTOM TOOL & REPLAY DOCK */}
@@ -365,7 +366,7 @@ export function App() {
             <div className="pipeline-tag">{activeScan.pipelineMode}</div>
             {activeScan.vlmError && (
               <div className="error-alert" role="alert">
-                云端家具识别失败，物体清单可能为空或不准确：{activeScan.vlmError}
+                云端家具识别未全部成功，物体清单可能不完整：{activeScan.vlmError}
               </div>
             )}
           </div>

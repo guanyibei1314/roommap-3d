@@ -12,7 +12,7 @@
   "ai": {
     "binding": "AI"
   },
-  // Per-IP cap on /api/vlm-identify. A live scan sends at most 20 requests per minute.
+  // Per-IP cap on /api/vlm-identify. A live scan sends one picture per direction, at most 30 per minute.
   "ratelimits": [
     {
       "name": "VLM_RATE_LIMITER",

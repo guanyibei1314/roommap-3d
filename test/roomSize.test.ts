@@ -1,9 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { applyVlmRoomHint, createDefaultRoomStructure, measureRoom, resizeScan } from '../src/engine/roomFitter';
 import {
-  ASSUMED_ROOM,
   metricDepthFromRoom,
-  remapBetweenRooms,
   type DisparityFrame,
   type RoomBox,
 } from '../src/engine/roomSolver';
@@ -91,11 +89,6 @@ describe('room measurement', () => {
   });
 });
 
-test('objects keep their bearing and wall-relative place when the room is measured', () => {
-  const to: RoomBox = { ...ASSUMED_ROOM.box, minX: -4.2, maxX: 4.2 };
-  expect(remapBetweenRooms(2.1, 0, ASSUMED_ROOM.box, to)[0]).toBeCloseTo(4.2);
-  expect(remapBetweenRooms(0, -0.9, ASSUMED_ROOM.box, to)).toEqual([0, -0.9]);
-});
 
 describe('resizing a scan', () => {
   const scan = () => ({

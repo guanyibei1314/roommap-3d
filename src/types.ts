@@ -174,6 +174,12 @@ export interface LiveMapperStats {
   coveragePct: number; // 0..100 estimated horizontal angular coverage
   fps: number;
   depthEngine?: 'ai_depth' | 'dfm_planar';
+  depthModel: { state: 'idle' | 'loading' | 'ready' | 'failed'; progress: number };
+  /** Directions sent for recognition so far, and how many of them still await an answer. */
+  viewCount: number;
+  pendingViews: number;
+  /** Too fast for sharp pictures. */
+  turningTooFast: boolean;
 }
 
 export interface LiveMapperUpdate {

@@ -1,4 +1,4 @@
-import type { CameraPose } from '../types';
+import type { BoundingBox2D, CameraPose } from '../types';
 import { pickEvenIndices } from './panGeometry';
 
 /**
@@ -17,6 +17,8 @@ export interface DisparityFrame {
   disparity: Float32Array;
   width: number;
   height: number;
+  /** Picture areas known to show furniture, which is not part of the walls. */
+  furniture?: BoundingBox2D[];
 }
 
 export interface RoomBox {
@@ -71,13 +73,16 @@ const MIN_HEIGHT = 2;
 const MAX_HEIGHT = 4.5;
 const MAX_PITCH_OFFSET = 0.2;
 const COST_SIGMA = 0.045;
+const TYPICAL_AREA_M2 = 14;
+/** Furniture boxes also contain some wall and floor, so they are not ignored entirely. */
+const FURNITURE_WEIGHT = 0.3;
 const SEED_SIZES = [2.4, 3.6, 5.2, 7.4];
 const SEED_CAMERA_FRACTIONS = [0.3, 0.5, 0.7];
 const MAX_SEEDS = 12;
 const MIN_FRAMES = 5;
 const MAX_FRAMES = 16;
 /** All four walls must have been seen. */
-const MAX_YAW_GAP = (100 * Math.PI) / 180;
+export const MAX_YAW_GAP = (100 * Math.PI) / 180;
 
 // Parameter vector: [minX, maxX, minZ, maxZ, height, rotation, pitchOffset], walls as distances
 type Params = number[];
@@ -97,6 +102,8 @@ interface FrameRays {
 interface PreparedFrame extends FrameRays {
   /** Disparity normalised as `(raw - offset) / range`. */
   d: Float32Array;
+  /** How much each sample says about walls, floor and ceiling. */
+  weight: Float32Array;
   offset: number;
   range: number;
 }
@@ -110,6 +117,7 @@ function prepareFrame(f: DisparityFrame): PreparedFrame | null {
   const rx = new Float32Array(n);
   const ry = new Float32Array(n);
   const d = new Float32Array(n);
+  const weight = new Float32Array(n).fill(1);
   const tanY = Math.tan((f.pose.fovDeg * Math.PI) / 360);
   const tanX = tanY * f.aspect;
   let k = 0;
@@ -124,6 +132,9 @@ function prepareFrame(f: DisparityFrame): PreparedFrame | null {
       rx[k] = ((x + 0.5) / f.width - 0.5) * 2 * tanX;
       ry[k] = (0.5 - (y + 0.5) / f.height) * 2 * tanY;
       d[k] = value;
+      if (f.furniture?.some((b) => u > b.x && u < b.x + b.w && v > b.y && v < b.y + b.h)) {
+        weight[k] = FURNITURE_WEIGHT;
+      }
       k++;
     }
   }
@@ -137,6 +148,7 @@ function prepareFrame(f: DisparityFrame): PreparedFrame | null {
     rx,
     ry,
     d,
+    weight,
     offset: lo,
     range,
     yaw: f.pose.yaw,
@@ -183,8 +195,8 @@ function shellInverseDepth(f: FrameRays, p: Params, out: Float32Array): void {
 function fitFrameAffine(
   f: PreparedFrame,
   shell: Float32Array
-): { alpha: number; beta: number; cost: number } {
-  const { n, d } = f;
+): { alpha: number; beta: number; cost: number; weight: number } {
+  const { n, d, weight } = f;
   let alpha = 0;
   let beta = 0;
   let cost = 1;
@@ -196,11 +208,11 @@ function fitFrameAffine(
     let sxx = 0;
     let sxy = 0;
     for (let i = 0; i < n; i++) {
-      let w = 1;
+      let w = weight[i];
       if (iter > 0) {
         const r = d[i] - alpha * shell[i] - beta;
         const q = 1 + (r * r) / (sigma * sigma);
-        w = 1 / (q * q);
+        w /= q * q;
         // Furniture stands in front of the shell; nothing real lies behind it
         if (r < 0) w *= 1.6;
       }
@@ -218,13 +230,15 @@ function fitFrameAffine(
     sigma = Math.max(COST_SIGMA, sigma * 0.55);
   }
   let sum = 0;
+  let total = 0;
   for (let i = 0; i < n; i++) {
     const r = d[i] - alpha * shell[i] - beta;
     const r2 = (r * r) / (COST_SIGMA * COST_SIGMA);
-    sum += r < 0 ? (1.6 * r2) / (1.6 * r2 + 1) : r2 / (r2 + 1);
+    sum += weight[i] * (r < 0 ? (1.6 * r2) / (1.6 * r2 + 1) : r2 / (r2 + 1));
+    total += weight[i];
   }
-  cost = sum / n;
-  return { alpha, beta, cost };
+  cost = sum / total;
+  return { alpha, beta, cost, weight: total };
 }
 
 function withinBounds(p: Params): boolean {
@@ -239,14 +253,19 @@ function makeObjective(frames: PreparedFrame[]): (p: Params) => number {
   return (p) => {
     if (!withinBounds(p)) return 10;
     let sum = 0;
+    let total = 0;
     for (const f of frames) {
       shellInverseDepth(f, p, shell);
-      sum += fitFrameAffine(f, shell).cost;
+      const fit = fitFrameAffine(f, shell);
+      // A picture full of furniture says little about the room
+      sum += fit.cost * fit.weight;
+      total += fit.weight;
     }
     // Weak priors only break ties where the images carry no information
     const h = (p[4] - ASSUMED_ROOM_HEIGHT) / 1;
     const tilt = p[6] / 0.1;
-    return sum / frames.length + 0.002 * h * h + 0.003 * tilt * tilt;
+    const size = Math.log(((p[0] + p[1]) * (p[2] + p[3])) / TYPICAL_AREA_M2);
+    return sum / total + 0.002 * h * h + 0.003 * tilt * tilt + 0.003 * size * size;
   };
 }
 
@@ -333,7 +352,7 @@ function toParams(s: RoomSolution): Params {
   return [-box.minX, box.maxX, -box.minZ, box.maxZ, box.height, box.rotation, s.pitchOffset];
 }
 
-function largestYawGap(yaws: number[]): number {
+export function largestYawGap(yaws: number[]): number {
   const turn = Math.PI * 2;
   const sorted = yaws.map((y) => ((y % turn) + turn) % turn).sort((a, b) => a - b);
   return Math.max(...sorted.map((y, i) => (sorted[i + 1] ?? sorted[0] + turn) - y));
@@ -447,31 +466,4 @@ export function metricDepthFromRoom(
     depth,
     pose: { ...frame.pose, pitch: frame.pose.pitch + solution.pitchOffset },
   };
-}
-
-/** Horizontal distance from the scan origin to the walls along a world-space direction. */
-function wallDistance(box: RoomBox, dirX: number, dirZ: number): number {
-  const cos = Math.cos(box.rotation);
-  const sin = Math.sin(box.rotation);
-  const x = dirX * cos - dirZ * sin;
-  const z = dirX * sin + dirZ * cos;
-  const tx = x > 0 ? box.maxX / x : x < 0 ? box.minX / x : Infinity;
-  const tz = z > 0 ? box.maxZ / z : z < 0 ? box.minZ / z : Infinity;
-  return Math.min(tx, tz);
-}
-
-/**
- * Moves a point placed while one room box was assumed to the matching spot of another box:
- * same bearing from the scan origin, same fraction of the way to the wall.
- */
-export function remapBetweenRooms(
-  x: number,
-  z: number,
-  from: RoomBox,
-  to: RoomBox
-): [number, number] {
-  const r = Math.hypot(x, z);
-  if (r < 1e-3) return [x, z];
-  const scale = wallDistance(to, x / r, z / r) / wallDistance(from, x / r, z / r);
-  return [x * scale, z * scale];
 }

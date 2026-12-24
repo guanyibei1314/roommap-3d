@@ -7,7 +7,9 @@ import type {
   RawKeyframe,
   ScanSettings,
 } from '../types';
-import { PAN_CLOCKWISE, pickEvenIndices, verticalFovDeg, yawDeltaFromFlow } from './panGeometry';
+import { loadModel, runDepth, runDetector } from './inference';
+import type { DepthOutput } from './inferenceProtocol';
+import { PAN_CLOCKWISE, verticalFovDeg, yawDeltaFromFlow } from './panGeometry';
 import { ASSUMED_ROOM, metricDepthFromRoom } from './roomSolver';
 import { isCloudVlmConfigured } from './vlmRequest';
 
@@ -70,13 +72,7 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-function mapLabel(rawLabel: string): { zh: string; category: ObjectCategory } {
-  const key = rawLabel.toLowerCase().trim();
-  if (LABEL_MAP[key]) return LABEL_MAP[key];
-  return { zh: rawLabel, category: 'small_item' };
-}
-
-async function loadImageToCanvas(
+export async function loadImageToCanvas(
   dataUrl: string,
   targetW: number,
   targetH: number
@@ -180,6 +176,54 @@ function edgePreservingSmooth(depth: Float32Array, w: number, h: number, relDiff
 }
 
 // Persistent fallback calibration parameters when a frame looks up or straight at a close wall with no visible floor
+/**
+ * Horizontal shift of the whole picture between two frames, in pixels. Compares coarse versions
+ * of both, so it also follows turns that move the scene further than the local flow search
+ * reaches; that matters on phones without a gyroscope, where it is the only heading.
+ */
+export function estimateHorizontalShift(prev: Float32Array, curr: Float32Array, w: number, h: number): number {
+  const f = 4;
+  const cw = Math.floor(w / f);
+  const ch = Math.floor(h / f);
+  const shrink = (src: Float32Array) => {
+    const out = new Float32Array(cw * ch);
+    for (let y = 0; y < ch * f; y++) {
+      for (let x = 0; x < cw * f; x++) {
+        out[Math.floor(y / f) * cw + Math.floor(x / f)] += src[y * w + x] / (f * f);
+      }
+    }
+    return out;
+  };
+  const a = shrink(prev);
+  const b = shrink(curr);
+  const maxDx = Math.floor(cw * 0.6);
+  const maxDy = 4;
+  const costs = new Float32Array(maxDx * 2 + 1).fill(Infinity);
+  for (let dx = -maxDx; dx <= maxDx; dx++) {
+    for (let dy = -maxDy; dy <= maxDy; dy++) {
+      let sum = 0;
+      let n = 0;
+      for (let y = Math.max(0, -dy); y < Math.min(ch, ch - dy); y++) {
+        for (let x = Math.max(0, -dx); x < Math.min(cw, cw - dx); x++) {
+          sum += Math.min(60, Math.abs(a[y * cw + x] - b[(y + dy) * cw + x + dx]));
+          n++;
+        }
+      }
+      // Bare walls match everywhere, so a longer shift needs a visibly better match
+      costs[dx + maxDx] = Math.min(costs[dx + maxDx], sum / n + 0.04 * Math.abs(dx));
+    }
+  }
+  let best = maxDx;
+  for (let i = 0; i < costs.length; i++) if (costs[i] < costs[best]) best = i;
+  let offset = 0;
+  if (best > 0 && best < costs.length - 1) {
+    const [l, c, r] = [costs[best - 1], costs[best], costs[best + 1]];
+    // Absolute differences form a V around the minimum
+    offset = l === c && r === c ? 0 : (l - r) / (2 * (Math.max(l, r) - c));
+  }
+  return (best - maxDx + offset) * f;
+}
+
 /**
  * Estimates relative horizontal/vertical optical flow (dx, dy) and scale divergence
  * between two consecutive keyframes using block matching on textured grid patches.
@@ -505,70 +549,7 @@ export function detectForegroundClustersFromDepth(
 }
 
 // Cached HuggingFace Transformers pipelines
-let cachedDepthPipe: any = null;
-let cachedDetectPipe: any = null;
-let cachedHostUsed = '';
-let liveDepthLoadingPromise: Promise<boolean> | null = null;
-let liveDepthFailed = false;
 
-async function pickRemoteHost(mirror: ScanSettings['mirror']): Promise<string> {
-  if (mirror === 'hf-mirror') return 'https://hf-mirror.com/';
-  // Default directly to huggingface.co to avoid browser CORS errors from hf-mirror.com
-  return 'https://huggingface.co/';
-}
-
-export function isLiveDepthModelReady(): boolean {
-  return Boolean(cachedDepthPipe);
-}
-
-/**
- * Non-blocking singleton loader for `onnx-community/depth-anything-v2-small` (q8).
- * Safe to fire-and-forget from LiveRoomMapper so live scanning upgrades automatically once ready.
- */
-export function ensureLiveDepthModel(settings: ScanSettings): Promise<boolean> {
-  if (settings.mode !== 'ai_hybrid') return Promise.resolve(false);
-  if (cachedDepthPipe) return Promise.resolve(true);
-  if (liveDepthFailed) return Promise.resolve(false);
-  if (liveDepthLoadingPromise) return liveDepthLoadingPromise;
-
-  liveDepthLoadingPromise = (async () => {
-    try {
-      const transformers = await import('@huggingface/transformers');
-      const host = await pickRemoteHost(settings.mirror);
-      transformers.env.allowLocalModels = false;
-      transformers.env.useBrowserCache = true;
-      transformers.env.remoteHost = host;
-      cachedHostUsed = host;
-
-      try {
-        cachedDepthPipe = await transformers.pipeline(
-          'depth-estimation',
-          'onnx-community/depth-anything-v2-small',
-          { dtype: 'q8' }
-        );
-      } catch {
-        cachedDepthPipe = await transformers.pipeline(
-          'depth-estimation',
-          'onnx-community/depth-anything-v2-small'
-        );
-      }
-      return Boolean(cachedDepthPipe);
-    } catch (err) {
-      console.warn('Background Depth Anything V2 load skipped:', err);
-      liveDepthFailed = true;
-      return false;
-    } finally {
-      liveDepthLoadingPromise = null;
-    }
-  })();
-
-  return liveDepthLoadingPromise;
-}
-
-/**
- * Extracts and bilinearly resamples raw disparity tensor from Depth Anything V2,
- * then calibrates it to metric depth via ground-plane anchor regression.
- */
 export interface AiDepthResult {
   /** Relative disparity straight from the network, the input for `solveRoomBox`. */
   disparity: Float32Array;
@@ -578,24 +559,15 @@ export interface AiDepthResult {
   height: number;
 }
 
-function parseAndCalibrateDepthOutput(
-  result: any,
+/** Resamples raw network output and scales it to metres under the default-room assumption. */
+export function toDepthResult(
+  output: DepthOutput,
   pose: CameraPose,
   aspect: number,
-  targetW: number,
-  targetH: number
+  targetW = 144
 ): AiDepthResult | null {
-  const rawTensor = result?.predicted_depth;
-  const rawImg = result?.depth;
-  const rawArr: Float32Array | Uint8Array | Uint8ClampedArray | undefined =
-    rawTensor?.data || rawImg?.data;
-  const dims: number[] | undefined = rawTensor?.dims;
-  const th = dims && dims.length >= 2 ? dims[dims.length - 2] : rawImg?.height || 0;
-  const tw = dims && dims.length >= 2 ? dims[dims.length - 1] : rawImg?.width || 0;
-
-  if (!rawArr || tw < 8 || th < 8) return null;
-
-  const stride = rawArr.length > tw * th ? Math.max(1, Math.round(rawArr.length / (tw * th))) : 1;
+  const { data: rawArr, width: tw, height: th } = output;
+  const targetH = Math.max(72, Math.round(targetW / Math.max(0.45, aspect)));
   const relDisp = new Float32Array(targetW * targetH);
 
   // Bilinear resampling for smooth gradients without grid stepping
@@ -611,10 +583,10 @@ function parseAndCalibrateDepthOutput(
       const x1 = Math.min(tw - 1, x0 + 1);
       const wx = clamp(fx - x0, 0, 1);
 
-      const v00 = Number(rawArr[(y0 * tw + x0) * stride]);
-      const v10 = Number(rawArr[(y0 * tw + x1) * stride]);
-      const v01 = Number(rawArr[(y1 * tw + x0) * stride]);
-      const v11 = Number(rawArr[(y1 * tw + x1) * stride]);
+      const v00 = rawArr[y0 * tw + x0];
+      const v10 = rawArr[y0 * tw + x1];
+      const v01 = rawArr[y1 * tw + x0];
+      const v11 = rawArr[y1 * tw + x1];
       const top = v00 + (v10 - v00) * wx;
       const bot = v01 + (v11 - v01) * wx;
       relDisp[y * targetW + x] = top + (bot - top) * wy;
@@ -629,118 +601,62 @@ function parseAndCalibrateDepthOutput(
   return { disparity: relDisp, depthMap: provisional.depth, width: targetW, height: targetH };
 }
 
-/**
- * Runs Depth Anything V2 on a single frame (data URL or HTMLCanvasElement) and returns
- * its disparity plus a provisional metric depth map, or `null` if the model is not yet loaded.
- */
-export async function estimateAiDepthMap(
-  dataUrlOrCanvas: string | HTMLCanvasElement,
-  pose: CameraPose,
-  aspect: number,
-  targetW = 144,
-  targetH?: number
-): Promise<AiDepthResult | null> {
-  if (!cachedDepthPipe) return null;
-  try {
-    const input =
-      typeof dataUrlOrCanvas === 'string'
-        ? dataUrlOrCanvas
-        : dataUrlOrCanvas.toDataURL('image/jpeg', 0.82);
-    const result = await cachedDepthPipe(input);
-    const outW = Math.max(64, targetW);
-    const outH = targetH ?? Math.max(72, Math.round(outW / Math.max(0.45, aspect)));
-    return parseAndCalibrateDepthOutput(result, pose, aspect, outW, outH);
-  } catch (err) {
-    console.warn('Live AI depth inference failed:', err);
-    return null;
-  }
-}
-
-async function loadAiPipelines(
+async function loadModels(
   settings: ScanSettings,
   onProgress?: (p: PipelineProgress) => void
-): Promise<{ depthPipe: any | null; detectPipe: any | null; modeLabel: string }> {
+): Promise<{ hasDepth: boolean; hasDetector: boolean; modeLabel: string }> {
   if (settings.mode === 'dfm_fast') {
-    return {
-      depthPipe: null,
-      detectPipe: null,
-      modeLabel: '纯本地平面几何 DfM（光流三角化 · 零下载模式）',
-    };
+    return { hasDepth: false, hasDetector: false, modeLabel: '纯本地平面几何 DfM（光流三角化 · 零下载模式）' };
   }
+  const report = (percent: number, message: string) =>
+    onProgress?.({ stage: 'loading_models', percent, message });
 
-  const cloudVlmActive = isCloudVlmConfigured(settings.vlm);
-
-  try {
-    onProgress?.({
-      stage: 'loading_models',
-      percent: 16,
-      message: cloudVlmActive
-        ? '正在连接端侧深度引擎（Depth Anything V2，语义识别由云端 VLM 接管）...'
-        : '正在连接端侧 AI 模型引擎（Depth Anything V2 + 目标检测）...',
-    });
-
-    const transformers = await import('@huggingface/transformers');
-    const host = await pickRemoteHost(settings.mirror);
-    transformers.env.allowLocalModels = false;
-    transformers.env.useBrowserCache = true;
-    transformers.env.remoteHost = host;
-
-    if (cachedHostUsed !== host) {
-      cachedDepthPipe = null;
-      cachedDetectPipe = null;
-      cachedHostUsed = host;
-    }
-
-    if (!cachedDepthPipe) {
-      onProgress?.({
-        stage: 'loading_models',
-        percent: 22,
-        message: '正在加载单目深度模型 Depth Anything V2（首次约 25MB，之后本地缓存）...',
-      });
-      try {
-        cachedDepthPipe = await transformers.pipeline(
-          'depth-estimation',
-          'onnx-community/depth-anything-v2-small',
-          { dtype: 'q8' }
-        );
-      } catch {
-        cachedDepthPipe = await transformers.pipeline(
-          'depth-estimation',
-          'onnx-community/depth-anything-v2-small'
-        );
-      }
-    }
-
-    // Skip slow local YOLOS-Tiny when Cloud VLM is enabled — cuts batch latency by >60s!
-    if (!cloudVlmActive && !cachedDetectPipe) {
-      onProgress?.({
-        stage: 'loading_models',
-        percent: 32,
-        message: '正在加载端侧室内家具检测模型（YOLOS-Tiny）...',
-      });
-      cachedDetectPipe = await transformers.pipeline('object-detection', 'Xenova/yolos-tiny');
-    }
-
-    return {
-      depthPipe: cachedDepthPipe,
-      detectPipe: cloudVlmActive ? null : cachedDetectPipe,
-      modeLabel: cloudVlmActive
-        ? '端侧 Depth Anything V2 + 3D 体素融合'
-        : '端侧 Depth Anything V2 + YOLOS + 3D 体素融合',
-    };
-  } catch (err) {
-    console.warn('AI models unavailable, falling back to planar DfM:', err);
-    onProgress?.({
-      stage: 'loading_models',
-      percent: 34,
-      message: '端侧大模型下载超时，已自动切换为平面几何 DfM + 体素融合重建...',
-    });
-    return {
-      depthPipe: null,
-      detectPipe: null,
-      modeLabel: '本地平面几何 DfM + 3D 体素融合（离线回退）',
-    };
+  report(16, '正在加载深度模型 Depth Anything V2（首次约 26MB，之后本地缓存）...');
+  const hasDepth = await loadModel('depth', settings, (pct) =>
+    report(16 + Math.round(pct * 0.12), `正在下载深度模型 ${pct}%（首次约 26MB，之后本地缓存）...`)
+  );
+  // The cloud model recognises furniture far better, so the local detector only stands in for it
+  let hasDetector = false;
+  if (!isCloudVlmConfigured(settings.vlm)) {
+    report(30, '正在加载端侧家具检测模型（YOLOS-Tiny）...');
+    hasDetector = await loadModel('detector', settings);
   }
+  if (!hasDepth) report(34, '深度模型未能加载，改用平面几何估算...');
+  const modeLabel = hasDepth
+    ? `端侧 Depth Anything V2${hasDetector ? ' + YOLOS' : ''} + 3D 体素融合`
+    : '本地平面几何 DfM + 3D 体素融合（深度模型未加载）';
+  return { hasDepth, hasDetector, modeLabel };
+}
+
+/** Finds furniture with the on-device detector. */
+export async function detectFurniture(
+  canvas: HTMLCanvasElement,
+  frameIdx: number
+): Promise<Detection2D[]> {
+  const found = await runDetector(canvas, 0.32);
+  return found
+    .filter((d) => LABEL_MAP[d.label.toLowerCase().trim()])
+    .slice(0, 12)
+    .map((d, idx) => {
+      const x = clamp(d.box.xmin, 0, 0.97);
+      const y = clamp(d.box.ymin, 0, 0.97);
+      const box: BoundingBox2D = {
+        x,
+        y,
+        w: clamp(d.box.xmax, x + 0.03, 1) - x,
+        h: clamp(d.box.ymax, y + 0.03, 1) - y,
+      };
+      const mapped = LABEL_MAP[d.label.toLowerCase().trim()];
+      return {
+        id: `det-${frameIdx}-${idx}`,
+        label: d.label,
+        zhName: mapped.zh,
+        category: mapped.category,
+        score: d.score,
+        box,
+        cropDataUrl: cropBoxFromCanvas(canvas, box),
+      };
+    });
 }
 
 /**
@@ -752,7 +668,7 @@ export async function processKeyframesVision(
   settings: ScanSettings,
   onProgress?: (p: PipelineProgress) => void
 ): Promise<{ frames: FrameVisionResult[]; pipelineMode: string }> {
-  const { depthPipe, detectPipe, modeLabel } = await loadAiPipelines(settings, onProgress);
+  const { hasDepth, hasDetector, modeLabel } = await loadModels(settings, onProgress);
   const cloudVlmActive = isCloudVlmConfigured(settings.vlm);
   // Photos are taken clockwise, as the capture instructions ask; videos carry a measured direction
   const panDirection = keyframes[0]?.panDirection ?? PAN_CLOCKWISE;
@@ -845,75 +761,31 @@ export async function processKeyframesVision(
     };
 
     // 2. Metric Depth Estimation (Depth Anything V2 + Ground-Plane Calibration, or Planar DfM)
-    let depthMap: Float32Array;
-    let disparity: Float32Array | undefined;
-    let depthWidth = flowW;
-    let depthHeight = flowH;
-
-    if (depthPipe) {
+    let ai: AiDepthResult | null = null;
+    if (hasDepth) {
       try {
-        const result = await depthPipe(kf.dataUrl);
-        const targetW = 144;
-        const targetH = Math.max(80, Math.round((144 * kf.height) / Math.max(1, kf.width)));
-        const parsed = parseAndCalibrateDepthOutput(result, pose, aspect, targetW, targetH);
-        if (parsed) {
-          depthMap = parsed.depthMap;
-          disparity = parsed.disparity;
-          depthWidth = parsed.width;
-          depthHeight = parsed.height;
-        } else {
-          depthMap = buildPlanarDfmMetricDepth(currGray, flowMagMap, medianFlow, flowW, flowH, pose, aspect);
-        }
+        ai = toDepthResult(await runDepth(fullCanvas, aspect), pose, aspect);
       } catch (e) {
         console.warn('Depth inference failed on frame', i, e);
-        depthMap = buildPlanarDfmMetricDepth(currGray, flowMagMap, medianFlow, flowW, flowH, pose, aspect);
       }
-    } else {
-      depthMap = buildPlanarDfmMetricDepth(currGray, flowMagMap, medianFlow, flowW, flowH, pose, aspect);
     }
+    const depthMap =
+      ai?.depthMap ??
+      buildPlanarDfmMetricDepth(currGray, flowMagMap, medianFlow, flowW, flowH, pose, aspect);
+    const depthWidth = ai?.width ?? flowW;
+    const depthHeight = ai?.height ?? flowH;
 
     const depthPreviewUrl = renderDepthPreview(depthMap, depthWidth, depthHeight);
 
-    // 3. Object Detection (skip noisy dfm_fallback boxes when Cloud VLM handles semantic recognition)
+    // 3. Local object detection, only when no cloud model will look at the pictures
     let detections: Detection2D[] = [];
-    if (detectPipe) {
+    if (hasDetector) {
       try {
-        const rawDets = await detectPipe(kf.dataUrl, { threshold: 0.32, percentage: true });
-        if (Array.isArray(rawDets)) {
-          detections = rawDets
-            .filter((d: any) => d?.label !== 'person' && d?.box)
-            .slice(0, 12)
-            .map((d: any, idx: number) => {
-              const { xmin, ymin, xmax, ymax } = d.box;
-              const norm = xmax > 1.5 || ymax > 1.5;
-              const bx = norm ? xmin / kf.width : xmin;
-              const by = norm ? ymin / kf.height : ymin;
-              const bw = norm ? (xmax - xmin) / kf.width : xmax - xmin;
-              const bh = norm ? (ymax - ymin) / kf.height : ymax - ymin;
-              const box: BoundingBox2D = {
-                x: Math.max(0, Math.min(0.95, bx)),
-                y: Math.max(0, Math.min(0.95, by)),
-                w: Math.max(0.03, Math.min(1 - bx, bw)),
-                h: Math.max(0.03, Math.min(1 - by, bh)),
-              };
-              const mapped = mapLabel(String(d.label || 'object'));
-              return {
-                id: `det-${i}-${idx}`,
-                label: String(d.label || 'object'),
-                zhName: mapped.zh,
-                category: mapped.category,
-                score: Number(d.score || 0.5),
-                box,
-                cropDataUrl: cropBoxFromCanvas(fullCanvas, box),
-              };
-            });
-        }
+        detections = await detectFurniture(fullCanvas, i);
       } catch (e) {
         console.warn('Object detection failed on frame', i, e);
       }
-    }
-
-    if (detections.length === 0 && !cloudVlmActive) {
+    } else if (!cloudVlmActive) {
       detections = detectForegroundClustersFromDepth(fullCanvas, depthMap, depthWidth, depthHeight, i);
     }
 
@@ -930,7 +802,7 @@ export async function processKeyframesVision(
       keyframe: kf,
       pose,
       depthMap,
-      disparity,
+      disparity: ai?.disparity,
       depthWidth,
       depthHeight,
       depthPreviewUrl,
@@ -939,38 +811,4 @@ export async function processKeyframesVision(
   }
 
   return { frames, pipelineMode: modeLabel };
-}
-
-/**
- * Builds a tiled contact sheet from up to 6 representative keyframes
- * and sends it to /api/vlm-identify for Cloud VLM semantic refinement.
- */
-export async function buildContactSheetBase64(keyframes: RawKeyframe[]): Promise<string> {
-  const picks = pickEvenIndices(keyframes.length, 6).map((i) => keyframes[i]);
-  const cols = Math.min(3, picks.length);
-  const rows = Math.ceil(picks.length / cols);
-  const tileW = 360;
-  const tileH = 270;
-
-  const canvas = document.createElement('canvas');
-  canvas.width = cols * tileW;
-  canvas.height = rows * tileH;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#0b0f17';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  for (let idx = 0; idx < picks.length; idx++) {
-    const kf = picks[idx];
-    const col = idx % cols;
-    const row = Math.floor(idx / cols);
-    const { canvas: imgC } = await loadImageToCanvas(kf.dataUrl, tileW, tileH);
-    ctx.drawImage(imgC, col * tileW, row * tileH);
-    ctx.fillStyle = 'rgba(0,0,0,0.65)';
-    ctx.fillRect(col * tileW + 8, row * tileH + 8, 86, 24);
-    ctx.fillStyle = '#38bdf8';
-    ctx.font = 'bold 14px monospace';
-    ctx.fillText(`Frame #${kf.index}`, col * tileW + 14, row * tileH + 25);
-  }
-
-  return canvas.toDataURL('image/jpeg', 0.8);
 }

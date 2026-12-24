@@ -111,20 +111,6 @@ export function sanitizeKnownNames(list) {
     .map((s) => s.slice(0, 40));
 }
 
-export function sanitizeExistingObjects(list) {
-  if (!Array.isArray(list)) return [];
-  const text = (v) => (v == null ? undefined : String(v).slice(0, 40));
-  return list
-    .filter((o) => o && typeof o === 'object')
-    .slice(0, 30)
-    .map((o) => ({
-      id: text(o.id),
-      rawLabel: text(o.rawLabel),
-      name: text(o.name),
-      category: text(o.category),
-    }));
-}
-
 /** An unparseable model reply is a failure, not "no furniture in view". */
 export function requireParsedReply(parsed) {
   if (!parsed) throw new HttpError(502, '视觉模型未返回可解析的结果，请重试');

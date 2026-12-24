@@ -15,7 +15,8 @@ import {
 import type { PipelineProgress, RawKeyframe, RoomScanResult, ScanSettings } from '../types';
 import { extractKeyframesFromPhotos, extractKeyframesFromVideo } from '../engine/videoExtractor';
 import { processKeyframesVision } from '../engine/visionAI';
-import { reconstructAndFitRoom } from '../engine/roomFitter';
+import { reconstructAndFitRoom } from '../engine/reconstruct';
+import { cameraAnglesFromOrientation } from '../engine/deviceOrientation';
 
 interface ScanModalProps {
   open: boolean;
@@ -70,8 +71,10 @@ export const ScanModal: React.FC<ScanModalProps> = ({
   useEffect(() => {
     if (!cameraActive) return;
     const handler = (ev: DeviceOrientationEvent) => {
-      if (typeof ev.alpha === 'number') setGyroHeading(Math.round(ev.alpha));
-      if (typeof ev.beta === 'number') setGyroBeta(Math.round(ev.beta - 90));
+      const angles = cameraAnglesFromOrientation(ev.alpha, ev.beta, ev.gamma);
+      if (!angles) return;
+      if (angles.yaw !== null) setGyroHeading(Math.round(((angles.yaw * 180) / Math.PI + 360) % 360));
+      setGyroBeta(Math.round((angles.pitch * 180) / Math.PI));
     };
     window.addEventListener('deviceorientation', handler);
     return () => window.removeEventListener('deviceorientation', handler);
@@ -172,7 +175,8 @@ export const ScanModal: React.FC<ScanModalProps> = ({
         frames,
         pipelineMode,
         settings,
-        roomTitle.trim() || '我的房间扫描'
+        roomTitle.trim() || '我的房间扫描',
+        (p) => setProgress(p)
       );
 
       setProgress({

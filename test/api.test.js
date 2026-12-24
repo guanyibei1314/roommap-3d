@@ -2,9 +2,12 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import worker from '../worker/index.js';
+import { resolveModelFile } from '../shared/modelFiles.js';
 import { isAllowedOrigin, resolveCustomBaseUrl } from '../shared/vlmGuards.js';
+import { extractJsonObject, normalizeRecognitionReply } from '../shared/vlmRecognition.js';
 
-const GOOD_REPLY = '{"roomType":"卧室","objects":[{"name":"书桌","category":"desk"}]}';
+const GOOD_REPLY =
+  '{"roomType":"卧室","objects":[{"name":"书桌","category":"desk","confidence":0.9,"box_2d":[500,100,800,600]}]}';
 
 describe('express server', () => {
   const received = [];
@@ -59,7 +62,7 @@ describe('express server', () => {
     fetch(`${base}/api/vlm-identify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
-      body: JSON.stringify({ mode: 'live', frameBase64: 'AAAA', ...body }),
+      body: JSON.stringify({ frameBase64: 'AAAA', ...body }),
     });
 
   test('never sends the server key to a caller-supplied base URL', async () => {
@@ -109,7 +112,7 @@ describe('cloudflare worker', () => {
         body:
           typeof body === 'string'
             ? body
-            : JSON.stringify({ mode: 'live', frameBase64: 'AAAA', ...body }),
+            : JSON.stringify({ frameBase64: 'AAAA', ...body }),
       }),
       env
     );
@@ -158,4 +161,61 @@ test('origin and base URL rules', () => {
   }
   expect(resolveCustomBaseUrl('http://localhost:11434/v1/', { allowPrivate: true })).toBe('http://localhost:11434/v1');
   expect(resolveCustomBaseUrl('')).toBe('https://api.openai.com/v1');
+});
+
+describe('recognition replies', () => {
+  const parse = (text) => normalizeRecognitionReply(extractJsonObject(text), 'p', 'm');
+
+  test('boxes on the 0-1000 grid become fractions of the picture', () => {
+    expect(parse(GOOD_REPLY).objects[0].box).toEqual({ x: 0.1, y: 0.5, w: 0.5, h: 0.3 });
+    // A small object in the corner has only small numbers, which are still on the same grid
+    const small = parse('{"objects":[{"name":"台灯","category":"lamp","confidence":0.8,"box_2d":[10,20,90,80]}]}');
+    expect(small.objects[0].box).toEqual({ x: 0.02, y: 0.01, w: 0.06, h: 0.08 });
+  });
+
+  test('a reply cut off in the middle keeps the complete objects', () => {
+    const cut = `{"roomType":"卧室","objects":[
+      {"name":"双人床","category":"bed","confidence":0.9,"box_2d":[400,0,900,700]},
+      {"name":"衣柜","category":"wardrobe","confidence":0.9,"box_2d":[100,700,900,990]},
+      {"name":"书`;
+    expect(parse(cut).objects.map((o) => o.name)).toEqual(['双人床', '衣柜']);
+  });
+
+  test('objects without a usable box or with little confidence are left out', () => {
+    const out = parse(`{"objects":[
+      {"name":"书桌","category":"desk","confidence":0.9},
+      {"name":"沙发","category":"sofa","confidence":0.1,"box_2d":[100,100,500,500]}]}`);
+    expect(out.objects).toEqual([]);
+  });
+});
+
+describe('model files', () => {
+  test('only the files the app loads are proxied', () => {
+    const model = '/hf/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx';
+    expect(resolveModelFile(model)).toBe(model.replace('/hf/', 'https://huggingface.co/'));
+    for (const path of [
+      '/hf/someone/else/resolve/main/config.json',
+      '/hf/onnx-community/depth-anything-v2-small/resolve/main/../../../x/config.json',
+      '/hf//evil.example/config.json',
+      '/other',
+    ]) {
+      expect(resolveModelFile(path)).toBeNull();
+    }
+  });
+});
+
+test('a compressed model file is passed on without the length of its packed form', async () => {
+  const realFetch = globalThis.fetch;
+  const load = async (headers) => {
+    globalThis.fetch = async () => new Response('{"a":1}', { headers });
+    const path = '/hf/onnx-community/depth-anything-v2-small/resolve/main/config.json';
+    return worker.fetch(new Request(`https://app.example${path}`), {});
+  };
+  try {
+    expect((await load({ 'Content-Length': '7' })).headers.get('Content-Length')).toBe('7');
+    const packed = await load({ 'Content-Length': '3', 'Content-Encoding': 'gzip' });
+    expect(packed.headers.get('Content-Length')).toBeNull();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

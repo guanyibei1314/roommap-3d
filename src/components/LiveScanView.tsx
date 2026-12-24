@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { DualViewport3D, type PointColorMode, type ViewLayoutMode } from './DualViewport3D';
 import { SimRoomRenderer } from './simRoomRenderer';
+import { cameraAnglesFromOrientation } from '../engine/deviceOrientation';
 import { LiveRoomMapper } from '../engine/liveMapper';
 import type {
   LiveMapperStats,
@@ -48,7 +49,15 @@ const INITIAL_STATS: ExtendedLiveStats = {
   pitchDeg: 0,
   coveragePct: 0,
   fps: 0,
+  depthModel: { state: 'idle', progress: 0 },
+  viewCount: 0,
+  pendingViews: 0,
+  turningTooFast: false,
 };
+
+const FRAME_INTERVAL_MS = 300;
+/** Assumed where the browser does not tell when a picture was taken. */
+const TYPICAL_CAMERA_DELAY_MS = 100;
 
 function formatCompactCount(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
@@ -70,7 +79,8 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   const timerRef = useRef<number | null>(null);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(false);
-  const baseAlphaRef = useRef<number | null>(null);
+  const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const skipFinishRef = useRef<AbortController | null>(null);
   const lastMotionTsRef = useRef<number>(0);
   const simYawRef = useRef<number>(0);
 
@@ -83,6 +93,8 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   const [liveScan, setLiveScan] = useState<RoomScanResult | null>(null);
   const [stats, setStats] = useState<ExtendedLiveStats>(INITIAL_STATS);
   const [overlays, setOverlays] = useState<LiveVlmOverlayItem[]>([]);
+  const [frameAspect, setFrameAspect] = useState(3 / 4);
+  const [finishing, setFinishing] = useState<{ done: number; total: number } | null>(null);
 
   const stopCameraStream = useCallback(() => {
     if (streamRef.current) {
@@ -137,8 +149,9 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+          // 4:3 uses the whole sensor; 16:9 would crop the field of view
+          width: { ideal: 1280 },
+          height: { ideal: 960 },
         },
         audio: false,
       });
@@ -182,12 +195,12 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     }
 
     mountedRef.current = true;
-    baseAlphaRef.current = null;
     lastMotionTsRef.current = 0;
     simYawRef.current = 0;
     setSelectedObjectId(null);
     setOverlays([]);
     setStats(INITIAL_STATS);
+    setFinishing(null);
 
     const mapper = new LiveRoomMapper(settings, (update) => {
       if (!mountedRef.current) return;
@@ -202,11 +215,36 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
 
     return () => {
       mountedRef.current = false;
+      skipFinishRef.current?.abort();
       stopIngestionLoop();
       stopCameraStream();
       mapperRef.current = null;
     };
   }, [open, settings, startCamera, stopCameraStream, stopIngestionLoop]);
+
+  // Keep the screen on: during a slow turn nobody touches it, and a sleeping phone stops the camera
+  useEffect(() => {
+    if (!open || !('wakeLock' in navigator)) return;
+    let closed = false;
+    const acquire = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const lock = await navigator.wakeLock.request('screen');
+        if (closed) void lock.release();
+        else wakeLockRef.current = lock;
+      } catch {
+        // Refused, e.g. in battery saver mode
+      }
+    };
+    void acquire();
+    document.addEventListener('visibilitychange', acquire);
+    return () => {
+      closed = true;
+      document.removeEventListener('visibilitychange', acquire);
+      void wakeLockRef.current?.release();
+      wakeLockRef.current = null;
+    };
+  }, [open]);
 
   // Bind DeviceOrientationEvent & DeviceMotionEvent while open (when using real camera)
   useEffect(() => {
@@ -215,28 +253,8 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     const onOrientation = (ev: DeviceOrientationEvent) => {
       const mapper = mapperRef.current;
       if (!mapper) return;
-      const alpha = typeof ev.alpha === 'number' ? ev.alpha : null;
-      const beta = typeof ev.beta === 'number' ? ev.beta : null;
-      if (alpha === null && beta === null) return;
-
-      let yawRad = 0;
-      if (alpha !== null) {
-        if (baseAlphaRef.current === null) {
-          baseAlphaRef.current = alpha;
-        }
-        let delta = alpha - baseAlphaRef.current;
-        if (delta > 180) delta -= 360;
-        if (delta < -180) delta += 360;
-        yawRad = (delta * Math.PI) / 180;
-      }
-
-      let pitchRad = 0;
-      if (beta !== null) {
-        const clamped = Math.max(-60, Math.min(60, beta - 90));
-        pitchRad = (clamped * Math.PI) / 180;
-      }
-
-      mapper.updateOrientation(yawRad, pitchRad);
+      const angles = cameraAnglesFromOrientation(ev.alpha, ev.beta, ev.gamma);
+      if (angles) mapper.updateOrientation(angles.yaw, angles.pitch, ev.timeStamp);
     };
 
     const onMotion = (ev: DeviceMotionEvent) => {
@@ -285,13 +303,13 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     };
   }, [open, cameraState]);
 
-  // 320ms frame ingestion loop
+  // Frame ingestion loop
   useEffect(() => {
     stopIngestionLoop();
     if (!open || !isScanning) return;
     if (cameraState !== 'ready' && cameraState !== 'sim') return;
 
-    const tick = async () => {
+    const tick = async (capturedAt?: number) => {
       if (!mountedRef.current || inFlightRef.current) return;
       const mapper = mapperRef.current;
       if (!mapper) return;
@@ -315,15 +333,17 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
           0.32
         );
         source = canvas;
+        setFrameAspect(canvas.width / canvas.height);
       } else {
         const video = videoRef.current;
         if (!video || video.readyState < 2 || video.videoWidth === 0) return;
         source = video;
+        setFrameAspect(video.videoWidth / video.videoHeight);
       }
 
       inFlightRef.current = true;
       try {
-        await mapper.ingestFrame(source);
+        await mapper.ingestFrame(source, capturedAt);
       } catch {
         // swallow single frame error so live stream stays resilient
       } finally {
@@ -331,7 +351,24 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
       }
     };
 
-    timerRef.current = window.setInterval(tick, 320);
+    const video = videoRef.current;
+    if (cameraState === 'ready' && video?.requestVideoFrameCallback) {
+      // Inside this callback the video shows exactly the picture the timestamp belongs to
+      let handle = 0;
+      let lastAt = -Infinity;
+      const onFrame: VideoFrameRequestCallback = (now, metadata) => {
+        handle = video.requestVideoFrameCallback(onFrame);
+        if (now - lastAt < FRAME_INTERVAL_MS) return;
+        lastAt = now;
+        void tick(metadata.captureTime ?? metadata.presentationTime - TYPICAL_CAMERA_DELAY_MS);
+      };
+      handle = video.requestVideoFrameCallback(onFrame);
+      return () => video.cancelVideoFrameCallback(handle);
+    }
+    timerRef.current = window.setInterval(
+      () => void tick(cameraState === 'ready' ? performance.now() - TYPICAL_CAMERA_DELAY_MS : undefined),
+      FRAME_INTERVAL_MS
+    );
     return () => stopIngestionLoop();
   }, [open, isScanning, cameraState, stopIngestionLoop]);
 
@@ -354,12 +391,13 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     stopCameraStream();
     setCameraError(null);
     simYawRef.current = 0;
+    // Frames from the real camera do not belong in the simulated room
+    handleReset();
     setCameraState('sim');
     setIsScanning(true);
   };
 
   const handleReset = () => {
-    baseAlphaRef.current = null;
     simYawRef.current = 0;
     setOverlays([]);
     setSelectedObjectId(null);
@@ -374,18 +412,27 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     }
   };
 
-  const handleFinishAndSave = () => {
+  const handleFinishAndSave = async () => {
     const mapper = mapperRef.current;
+    if (!mapper || finishing) return;
     stopIngestionLoop();
     stopCameraStream();
     setIsScanning(false);
-    if (mapper) {
-      const now = new Date();
-      const timeTag = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-      const result = mapper.finalize(`实时扫描房间 ${timeTag}`);
+    setFinishing({ done: 0, total: 0 });
+    const skip = new AbortController();
+    skipFinishRef.current = skip;
+
+    const now = new Date();
+    const timeTag = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    try {
+      const result = await mapper.finish(`实时扫描房间 ${timeTag}`, setFinishing, skip.signal);
+      // Closed in the meantime
+      if (mapperRef.current !== mapper) return;
       onComplete(result);
+      onClose();
+    } finally {
+      setFinishing(null);
     }
-    onClose();
   };
 
   const handleClose = () => {
@@ -414,7 +461,23 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     return { text: '云端待命', cls: 'vlm-idle' };
   })();
 
-  const depthEngineLabel = stats.depthEngine === 'ai_depth' ? 'AI深度' : '平面光流';
+  const depthEngineLabel = (() => {
+    if (stats.depthEngine === 'ai_depth') return 'AI深度';
+    if (stats.depthModel.state === 'loading') {
+      return stats.depthModel.progress > 0 ? `深度模型 ${stats.depthModel.progress}%` : '深度模型加载中';
+    }
+    if (stats.depthModel.state === 'failed') return '深度模型加载失败';
+    return stats.depthModel.state === 'ready' ? 'AI深度就绪' : '平面光流';
+  })();
+
+  const cameraHint = (() => {
+    if (cameraState === 'sim') return '模拟演示流运行中 · 正在实时生成 3D 点云与白模';
+    if (stats.turningTooFast) return '转慢一点，画面糊了会认不准家具';
+    if (stats.coveragePct >= 95) {
+      return stats.pendingViews > 0 ? '已转满一圈，可以点「完成并保存」，剩余画面会自动补认' : '已转满一圈，可以点「完成并保存」';
+    }
+    return '竖屏握持手机，站在原地缓慢转一整圈';
+  })();
 
   return (
     <div className="live-studio-overlay">
@@ -482,15 +545,15 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
       <div className="live-split-body">
         {/* CAMERA + 2D VLM OVERLAY PANE */}
         <section className="live-camera-pane">
+          {/* Sized like the camera picture, so boxes given in picture coordinates line up */}
+          <div className="live-picture" style={{ '--picture-aspect': frameAspect } as React.CSSProperties}>
           {cameraState === 'sim' ? (
             <canvas ref={simCanvasRef} width={480} height={360} className="live-video-el" />
           ) : (
             <video ref={videoRef} playsInline muted autoPlay className="live-video-el" />
           )}
-
-          {/* 2D BOUNDING BOXES + RETICLE OVERLAY */}
-          {(cameraState === 'ready' || cameraState === 'sim') && (
-            <div className="live-overlay-layer">
+            {(cameraState === 'ready' || cameraState === 'sim') && (
+              <div className="live-overlay-layer">
               {/* Subtle center scanning reticle */}
               <div className={`scan-reticle ${isScanning ? 'active' : ''}`}>
                 <span className="reticle-corner tl" />
@@ -524,7 +587,12 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
                   </div>
                 );
               })}
+              </div>
+            )}
+          </div>
 
+          {(cameraState === 'ready' || cameraState === 'sim') && (
+            <div className="live-overlay-layer">
               {/* Compass & Orientation HUD */}
               <div className="live-compass-badge">
                 <Compass size={12} />
@@ -542,10 +610,8 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
               </div>
 
               {/* Bottom guidance hint */}
-              <div className="live-camera-hint">
-                {cameraState === 'sim'
-                  ? '模拟演示流运行中 · 正在实时生成 3D 点云与白模'
-                  : '竖屏握持手机，站在原地缓慢转一整圈'}
+              <div className={`live-camera-hint ${stats.turningTooFast ? 'is-warning' : ''}`}>
+                {cameraHint}
               </div>
             </div>
           )}
@@ -619,6 +685,20 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
         </section>
       </div>
 
+      {finishing && (
+        <div className="live-finishing" role="status">
+          <Radio size={26} className="pulse-icon" />
+          <p>
+            {finishing.total > 0
+              ? `正在补认剩余画面并测量房间 ${finishing.done}/${finishing.total}`
+              : '正在测量房间...'}
+          </p>
+          <button className="btn-secondary" onClick={() => skipFinishRef.current?.abort()}>
+            跳过，直接保存
+          </button>
+        </div>
+      )}
+
       {/* BOTTOM ACTION BAR */}
       <footer className="live-action-bar">
         <button
@@ -643,7 +723,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
 
         <button
           className="btn-primary live-finish-btn"
-          disabled={stats.frameCount < 1}
+          disabled={stats.frameCount < 1 || finishing !== null}
           onClick={handleFinishAndSave}
         >
           <CheckCircle2 size={16} />

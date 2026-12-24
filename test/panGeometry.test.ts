@@ -1,6 +1,8 @@
-import { expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import { pickEvenIndices, votePanDirection, yawDeltaFromFlow } from '../src/engine/panGeometry';
+import { cameraAnglesFromOrientation, OrientationHistory } from '../src/engine/deviceOrientation';
 import { unprojectPoint } from '../src/engine/roomFitter';
+import { estimateHorizontalShift } from '../src/engine/visionAI';
 
 test('flow yaw has the same handedness as unprojection', () => {
   // Scene moving right in the image => camera turned left => view direction swings toward -X
@@ -17,7 +19,7 @@ test('pan direction needs clear evidence', () => {
   expect(votePanDirection([0, 1, -1])).toBeUndefined();
 });
 
-test('contact sheet covers the whole sweep', () => {
+test('picked frames cover the whole sweep', () => {
   for (let n = 3; n <= 24; n++) {
     const idx = pickEvenIndices(n, 6);
     expect(idx).toHaveLength(Math.min(n, 6));
@@ -26,4 +28,52 @@ test('contact sheet covers the whole sweep', () => {
     const gaps = idx.map((v, i) => (idx[i + 1] ?? n) - v);
     expect(Math.max(...gaps) - Math.min(...gaps)).toBeLessThanOrEqual(1);
   }
+});
+
+describe('device orientation', () => {
+  const deg = 180 / Math.PI;
+
+  test('an upright phone looks ahead and alpha turns it left', () => {
+    const a = cameraAnglesFromOrientation(30, 90, 0)!;
+    expect(a.yaw! * deg).toBeCloseTo(30);
+    expect(a.pitch * deg).toBeCloseTo(0);
+    expect(cameraAnglesFromOrientation(30, 70, 0)!.pitch * deg).toBeCloseTo(-20);
+  });
+
+  test('the same direction split differently between alpha and gamma gives one heading', () => {
+    // Upright, alpha and gamma turn around the same axis
+    const a = cameraAnglesFromOrientation(50, 90, 0)!;
+    const b = cameraAnglesFromOrientation(20, 90, 30)!;
+    expect(b.yaw!).toBeCloseTo(a.yaw!);
+  });
+
+  test('a phone without a heading still reports pitch', () => {
+    expect(cameraAnglesFromOrientation(null, 80, 0)).toMatchObject({ yaw: null });
+    expect(cameraAnglesFromOrientation(null, null, null)).toBeNull();
+  });
+
+  test('readings are interpolated at the time of the picture, across the wrap', () => {
+    const h = new OrientationHistory();
+    h.add(1000, 3.1, 0);
+    h.add(1100, -3.1, 0.2);
+    const { yaw, pitch } = h.at(1050)!;
+    expect(Math.abs(yaw!)).toBeCloseTo(Math.PI);
+    expect(pitch).toBeCloseTo(0.1);
+    expect(h.at(9000)).toBeNull();
+  });
+});
+
+test('picture shift is found even when the scene moves by a quarter of the image', () => {
+  const [w, h] = [120, 160];
+  const picture = (shift: number) =>
+    Float32Array.from({ length: w * h }, (_, i) => {
+      const x = (i % w) - shift;
+      const y = Math.floor(i / w);
+      return 128 + 60 * Math.sin(x * 0.11 + Math.sin(y * 0.05) * 2) + 40 * Math.sin(x * 0.043 + y * 0.03);
+    });
+  for (const shift of [0, 5, 30, -28]) {
+    expect(Math.abs(estimateHorizontalShift(picture(0), picture(shift), w, h) - shift)).toBeLessThan(1.5);
+  }
+  const blank = new Float32Array(w * h).fill(200);
+  expect(estimateHorizontalShift(blank, blank, w, h)).toBe(0);
 });
