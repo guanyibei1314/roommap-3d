@@ -349,6 +349,11 @@ export function App() {
             </div>
             <p className="summary-text">{activeScan.summary}</p>
             <div className="pipeline-tag">{activeScan.pipelineMode}</div>
+            {activeScan.vlmError && (
+              <div className="error-alert" role="alert">
+                云端家具识别失败，物体清单可能为空或不准确：{activeScan.vlmError}
+              </div>
+            )}
           </div>
 
           <div className="search-box">

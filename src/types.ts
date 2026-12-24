@@ -47,6 +47,7 @@ export interface RawKeyframe {
   dataUrl: string;
   gyroYaw?: number;
   gyroPitch?: number;
+  panDirection?: 1 | -1; // measured sweep direction, +1 = turning left (counter-clockwise)
 }
 
 export interface PointCloudData {
@@ -108,6 +109,7 @@ export interface RoomScanResult {
   roomType: string;
   summary: string;
   pipelineMode: string;
+  vlmError?: string; // set when cloud recognition was requested but never succeeded
   pointCloud: PointCloudData;
   trajectory: CameraPose[];
   structure: RoomStructure;

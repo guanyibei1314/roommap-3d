@@ -36,7 +36,7 @@ export default defineConfig({
         chunkFileNames: 'assets/[name].js',
         assetFileNames: 'assets/[name][extname]',
         manualChunks(id) {
-          if (id.includes('/src/engine/visionAI')) return 'vision';
+          if (/\/src\/engine\/(?:visionAI|videoExtractor)/.test(id)) return 'vision';
           if (id.includes('/src/engine/liveMapper')) return 'live-engine';
           if (id.includes('/src/engine/roomFitter')) return 'fitter';
           if (id.includes('/src/engine/demoRoom')) return 'demo';

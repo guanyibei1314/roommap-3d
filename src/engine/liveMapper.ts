@@ -12,6 +12,8 @@ import type {
   ScanSettings,
 } from '../types';
 import { VoxelPointCloud } from './voxelCloud';
+import { yawDeltaFromFlow } from './panGeometry';
+import { isCloudVlmConfigured, requestVlm } from './vlmRequest';
 import {
   buildPlanarDfmMetricDepth,
   computeDepthEdgeMask,
@@ -289,7 +291,7 @@ export class LiveRoomMapper {
         const fovRad = (CAMERA_FOV_DEG * Math.PI) / 180;
         const dx = Math.abs(medianDx) >= 1 ? medianDx : 0;
         const dy = Math.abs(medianDy) >= 1 ? medianDy : 0;
-        const dyaw = (-dx / flowW) * fovRad * 1.15;
+        const dyaw = yawDeltaFromFlow(dx, flowW, CAMERA_FOV_DEG, aspect);
         const dpitch = (dy / flowH) * fovRad * 0.42;
         this.yaw = wrapAngle(this.yaw + dyaw);
         this.pitch = clamp(this.pitch * 0.88 + dpitch, -0.5, 0.4);
@@ -299,19 +301,20 @@ export class LiveRoomMapper {
       const flowMag = Math.hypot(medianDx, medianDy);
       if (this.settings.scanMotion === 'walk') {
         const step = flowMag > 2.2 ? 0.14 : 0;
-        const moveHeading = this.yaw + Math.PI / 2;
+        // Side-step along the camera's right vector (cos yaw, -sin yaw)
         this.posX = clamp(
-          (this.posX + Math.sin(moveHeading) * step + this.motionOffsetX * 0.12) * 0.97,
+          (this.posX + Math.cos(this.yaw) * step + this.motionOffsetX * 0.12) * 0.97,
           -2.2,
           2.2
         );
         this.posZ = clamp(
-          (this.posZ - Math.cos(moveHeading) * step + this.motionOffsetZ * 0.12) * 0.97,
+          (this.posZ - Math.sin(this.yaw) * step + this.motionOffsetZ * 0.12) * 0.97,
           -2.2,
           2.2
         );
       } else {
-        this.posX = clamp(Math.sin(this.yaw) * 0.16 + this.motionOffsetX * 0.35, -1.8, 1.8);
+        // Phone is held at arm's length, so it sits ahead of the pivot along the view direction
+        this.posX = clamp(-Math.sin(this.yaw) * 0.16 + this.motionOffsetX * 0.35, -1.8, 1.8);
         this.posZ = clamp(-Math.cos(this.yaw) * 0.16 + this.motionOffsetZ * 0.35, -1.8, 1.8);
       }
 
@@ -644,6 +647,10 @@ export class LiveRoomMapper {
       roomType: this.roomType,
       summary: finalSummary,
       pipelineMode: modeTag,
+      vlmError:
+        this.canCallCloudVlm() && this.vlmCalls === 0
+          ? this.vlmLastError || '扫描结束时识别结果尚未返回'
+          : undefined,
       pointCloud,
       trajectory: finalTrajectory,
       structure,
@@ -767,10 +774,7 @@ export class LiveRoomMapper {
   }
 
   private canCallCloudVlm(): boolean {
-    return (
-      this.settings.vlm.enabled &&
-      (this.settings.vlm.provider === 'builtin' || Boolean(this.settings.vlm.apiKey.trim()))
-    );
+    return isCloudVlmConfigured(this.settings.vlm);
   }
 
   private markYawCoverage(yawRad: number): void {
@@ -958,35 +962,11 @@ export class LiveRoomMapper {
         .map((o) => o.name)
         .slice(0, 16);
 
-      const resp = await fetch('/api/vlm-identify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'live',
-          provider: this.settings.vlm.provider,
-          apiKey: this.settings.vlm.apiKey.trim(),
-          baseUrl: this.settings.vlm.baseUrl,
-          model: this.settings.vlm.model,
-          frameBase64: snap.frameBase64,
-          knownObjects,
-        }),
+      const data = await requestVlm(this.settings.vlm, {
+        mode: 'live',
+        frameBase64: snap.frameBase64,
+        knownObjects,
       });
-
-      if (snap.generation !== this.generation) return;
-
-      if (!resp.ok) {
-        const errBody = await resp.json().catch(() => ({}));
-        const msg =
-          typeof errBody?.error === 'string' && errBody.error.trim()
-            ? errBody.error.trim()
-            : `识别服务返回 HTTP ${resp.status}`;
-        this.vlmStatus = 'error';
-        this.vlmLastError = msg;
-        this.emitUpdate();
-        return;
-      }
-
-      const data = await resp.json();
       if (snap.generation !== this.generation) return;
 
       if (typeof data?.roomType === 'string' && data.roomType.trim()) {

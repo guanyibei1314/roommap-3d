@@ -404,7 +404,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
                 {!cameraActive ? (
                   <div className="camera-init">
                     <Compass size={32} />
-                    <p>打开后置摄像头 + 手机陀螺仪，每转动约 30° 点击一次快门（共拍 8~12 张），自动记录真实空间角度。</p>
+                    <p>打开后置摄像头 + 手机陀螺仪，按顺时针方向每转动约 30° 点击一次快门（共拍 8~12 张），自动记录真实空间角度。</p>
                     <button className="btn-primary" onClick={startCamera}>
                       <Camera size={16} /> 启动后置摄像头
                     </button>

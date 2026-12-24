@@ -9,6 +9,7 @@ import type {
   ScanSettings,
 } from '../types';
 import { VoxelPointCloud } from './voxelCloud';
+import { isCloudVlmConfigured, requestVlm } from './vlmRequest';
 import {
   buildContactSheetBase64,
   computeDepthEdgeMask,
@@ -1150,152 +1151,140 @@ export async function reconstructAndFitRoom(
   let roomType = '室内房间';
   let summary = '';
 
-  const canCallVlm =
-    settings.vlm.enabled &&
-    (settings.vlm.provider === 'builtin' || Boolean(settings.vlm.apiKey.trim()));
+  let vlmError: string | undefined;
 
-  if (canCallVlm && frames.length > 0) {
+  if (isCloudVlmConfigured(settings.vlm) && frames.length > 0) {
     try {
       const contactSheetBase64 = await buildContactSheetBase64(frames.map((f) => f.keyframe));
-      const resp = await fetch('/api/vlm-identify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'batch',
-          provider: settings.vlm.provider,
-          apiKey: settings.vlm.apiKey.trim(),
-          baseUrl: settings.vlm.baseUrl,
-          model: settings.vlm.model,
-          contactSheetBase64,
-          existingObjects: fittedObjects.map((o) => ({
-            id: o.id,
-            rawLabel: o.rawLabel,
-            name: o.name,
-            category: o.category,
-          })),
-        }),
+      const vlmData = await requestVlm(settings.vlm, {
+        mode: 'batch',
+        contactSheetBase64,
+        existingObjects: fittedObjects.map((o) => ({
+          id: o.id,
+          rawLabel: o.rawLabel,
+          name: o.name,
+          category: o.category,
+        })),
       });
 
-      if (resp.ok) {
-        const vlmData = await resp.json();
-        if (vlmData.roomType) roomType = String(vlmData.roomType);
-        if (vlmData.summary) summary = String(vlmData.summary);
+      if (vlmData.roomType) roomType = String(vlmData.roomType);
+      if (vlmData.summary) summary = String(vlmData.summary);
 
-        const vlmRoomW = Number(vlmData.estRoomWidthM);
-        const vlmRoomD = Number(vlmData.estRoomDepthM);
-        if (
-          (Number.isFinite(vlmRoomW) && vlmRoomW >= 2.0 && vlmRoomW <= 9.0) ||
-          (Number.isFinite(vlmRoomD) && vlmRoomD >= 2.0 && vlmRoomD <= 9.0)
-        ) {
-          const refit = fitRoomStructureFromPoints(rawView.positions, rawView.count, {
-            estimateRotation: true,
-            symmetricOrigin: false,
-            vlmRoomHint: {
-              width: Number.isFinite(vlmRoomW) ? vlmRoomW : undefined,
-              depth: Number.isFinite(vlmRoomD) ? vlmRoomD : undefined,
-            },
-          });
-          structure = refit.structure;
-          rawFloorY = refit.rawFloorY;
-          alignRot = refit.alignRot;
-          cx = refit.centerX;
-          cz = refit.centerZ;
-          cosA = Math.cos(alignRot);
-          sinA = Math.sin(alignRot);
-          halfW = structure.width / 2;
-          halfD = structure.depth / 2;
-        }
-
-        if (Array.isArray(vlmData.refinedObjects)) {
-          for (const ref of vlmData.refinedObjects) {
-            const target = fittedObjects.find((o) => o.id === ref.id);
-            if (!target) continue;
-            if (ref.name) target.name = String(ref.name);
-            if (isValidObjectCategory(ref.category)) {
-              const cat: ObjectCategory = ref.category;
-              target.category = cat;
-              target.supportSurface = isTabletopCategory(cat) ? 'tabletop' : 'floor';
-              const def = DEFAULT_DIMS[cat];
-              target.size = [def[0], def[1], def[2]];
-            }
-            if (ref.note) target.note = String(ref.note);
-            const sp = parseVlmSpatialHints(ref as Record<string, unknown>);
-            if (sp.placement) {
-              target.placement = sp.placement;
-              if (sp.placement === 'on_surface') target.supportSurface = 'tabletop';
-            }
-            if (typeof sp.distanceM === 'number') target.distanceM = sp.distanceM;
-            if (sp.estWidthM || sp.estHeightM || sp.estDepthM) {
-              target.size = [
-                sp.estWidthM ?? target.size[0],
-                sp.estHeightM ?? target.size[1],
-                sp.estDepthM ?? target.size[2],
-              ];
-            }
-            normalizeObjectCategoryAndSize(target);
-          }
-        }
-
-        if (Array.isArray(vlmData.extraItems)) {
-          for (const extra of vlmData.extraItems.slice(0, 8)) {
-            const extraName = String(extra.name || '').trim();
-            if (!extraName || isIgnoredArchitecturalFeature(extraName, String(extra.category || ''))) {
-              continue;
-            }
-            const cat: ObjectCategory = isValidObjectCategory(extra.category)
-              ? extra.category
-              : 'small_item';
-            const sp = parseVlmSpatialHints(extra as Record<string, unknown>);
-            const fIdx = Math.max(0, Math.min(frames.length - 1, Number(extra.frameIndex) || 0));
-            const fr = frames[fIdx];
-            const rx = clamp(Number(extra.relativeX) || 0.5, 0.12, 0.88);
-            const ry = clamp(Number(extra.relativeY) || 0.55, 0.18, 0.88);
-            const mapD = getMedianDepthInBox(fr.depthMap, fr.depthWidth, fr.depthHeight, {
-              x: rx - 0.1,
-              y: ry - 0.1,
-              w: 0.2,
-              h: 0.2,
-            });
-            const fusedD =
-              typeof sp.distanceM === 'number' ? 0.55 * mapD + 0.45 * sp.distanceM : mapD;
-            const aspect = fr.keyframe.width / Math.max(1, fr.keyframe.height);
-            const [ox, , oz] = unprojectPoint(rx, ry, fusedD, fr.pose, aspect);
-            const wx = clamp(ox * cosA - oz * sinA - cx, -halfW + 0.25, halfW - 0.25);
-            const wz = clamp(ox * sinA + oz * cosA - cz, -halfD + 0.25, halfD - 0.25);
-            const def = DEFAULT_DIMS[cat];
-            const isFloorLamp = /落地灯/.test(extraName);
-            const tabletop = !isFloorLamp && (isTabletopCategory(cat) || sp.placement === 'on_surface');
-
-            fittedObjects.push(
-              normalizeObjectCategoryAndSize({
-                id: `vlm-${fittedObjects.length + 1}`,
-                name: extraName,
-                rawLabel: 'vlm_extra',
-                category: cat,
-                confidence: 0.86,
-                position: [Number(wx.toFixed(2)), tabletop ? 0.75 : 0, Number(wz.toFixed(2))],
-                size: [
-                  sp.estWidthM ?? def[0],
-                  sp.estHeightM ?? def[1],
-                  sp.estDepthM ?? def[2],
-                ],
-                rotationY: 0,
-                frameFirstSeen: fIdx,
-                note: '由云端 VLM 识别',
-                supportSurface: tabletop ? 'tabletop' : 'floor',
-                placement: sp.placement,
-                distanceM: Number(fusedD.toFixed(2)),
-              })
-            );
-          }
-        }
-
-        fittedObjects = deduplicateFittedObjects(fittedObjects, structure, 24);
-        pipelineMode +=
-          settings.vlm.provider === 'builtin' ? ' + 内置云端视觉模型' : ' + 云端 VLM 语义增强';
+      const vlmRoomW = Number(vlmData.estRoomWidthM);
+      const vlmRoomD = Number(vlmData.estRoomDepthM);
+      if (
+        (Number.isFinite(vlmRoomW) && vlmRoomW >= 2.0 && vlmRoomW <= 9.0) ||
+        (Number.isFinite(vlmRoomD) && vlmRoomD >= 2.0 && vlmRoomD <= 9.0)
+      ) {
+        const refit = fitRoomStructureFromPoints(rawView.positions, rawView.count, {
+          estimateRotation: true,
+          symmetricOrigin: false,
+          vlmRoomHint: {
+            width: Number.isFinite(vlmRoomW) ? vlmRoomW : undefined,
+            depth: Number.isFinite(vlmRoomD) ? vlmRoomD : undefined,
+          },
+        });
+        structure = refit.structure;
+        rawFloorY = refit.rawFloorY;
+        alignRot = refit.alignRot;
+        cx = refit.centerX;
+        cz = refit.centerZ;
+        cosA = Math.cos(alignRot);
+        sinA = Math.sin(alignRot);
+        halfW = structure.width / 2;
+        halfD = structure.depth / 2;
       }
+
+      if (Array.isArray(vlmData.refinedObjects)) {
+        for (const ref of vlmData.refinedObjects) {
+          const target = fittedObjects.find((o) => o.id === ref.id);
+          if (!target) continue;
+          if (ref.name) target.name = String(ref.name);
+          if (isValidObjectCategory(ref.category)) {
+            const cat: ObjectCategory = ref.category;
+            target.category = cat;
+            target.supportSurface = isTabletopCategory(cat) ? 'tabletop' : 'floor';
+            const def = DEFAULT_DIMS[cat];
+            target.size = [def[0], def[1], def[2]];
+          }
+          if (ref.note) target.note = String(ref.note);
+          const sp = parseVlmSpatialHints(ref as Record<string, unknown>);
+          if (sp.placement) {
+            target.placement = sp.placement;
+            if (sp.placement === 'on_surface') target.supportSurface = 'tabletop';
+          }
+          if (typeof sp.distanceM === 'number') target.distanceM = sp.distanceM;
+          if (sp.estWidthM || sp.estHeightM || sp.estDepthM) {
+            target.size = [
+              sp.estWidthM ?? target.size[0],
+              sp.estHeightM ?? target.size[1],
+              sp.estDepthM ?? target.size[2],
+            ];
+          }
+          normalizeObjectCategoryAndSize(target);
+        }
+      }
+
+      if (Array.isArray(vlmData.extraItems)) {
+        for (const extra of vlmData.extraItems.slice(0, 8)) {
+          const extraName = String(extra.name || '').trim();
+          if (!extraName || isIgnoredArchitecturalFeature(extraName, String(extra.category || ''))) {
+            continue;
+          }
+          const cat: ObjectCategory = isValidObjectCategory(extra.category)
+            ? extra.category
+            : 'small_item';
+          const sp = parseVlmSpatialHints(extra as Record<string, unknown>);
+          const fIdx = Math.max(0, Math.min(frames.length - 1, Number(extra.frameIndex) || 0));
+          const fr = frames[fIdx];
+          const rx = clamp(Number(extra.relativeX) || 0.5, 0.12, 0.88);
+          const ry = clamp(Number(extra.relativeY) || 0.55, 0.18, 0.88);
+          const mapD = getMedianDepthInBox(fr.depthMap, fr.depthWidth, fr.depthHeight, {
+            x: rx - 0.1,
+            y: ry - 0.1,
+            w: 0.2,
+            h: 0.2,
+          });
+          const fusedD =
+            typeof sp.distanceM === 'number' ? 0.55 * mapD + 0.45 * sp.distanceM : mapD;
+          const aspect = fr.keyframe.width / Math.max(1, fr.keyframe.height);
+          const [ox, , oz] = unprojectPoint(rx, ry, fusedD, fr.pose, aspect);
+          const wx = clamp(ox * cosA - oz * sinA - cx, -halfW + 0.25, halfW - 0.25);
+          const wz = clamp(ox * sinA + oz * cosA - cz, -halfD + 0.25, halfD - 0.25);
+          const def = DEFAULT_DIMS[cat];
+          const isFloorLamp = /落地灯/.test(extraName);
+          const tabletop = !isFloorLamp && (isTabletopCategory(cat) || sp.placement === 'on_surface');
+
+          fittedObjects.push(
+            normalizeObjectCategoryAndSize({
+              id: `vlm-${fittedObjects.length + 1}`,
+              name: extraName,
+              rawLabel: 'vlm_extra',
+              category: cat,
+              confidence: 0.86,
+              position: [Number(wx.toFixed(2)), tabletop ? 0.75 : 0, Number(wz.toFixed(2))],
+              size: [
+                sp.estWidthM ?? def[0],
+                sp.estHeightM ?? def[1],
+                sp.estDepthM ?? def[2],
+              ],
+              rotationY: 0,
+              frameFirstSeen: fIdx,
+              note: '由云端 VLM 识别',
+              supportSurface: tabletop ? 'tabletop' : 'floor',
+              placement: sp.placement,
+              distanceM: Number(fusedD.toFixed(2)),
+            })
+          );
+        }
+      }
+
+      fittedObjects = deduplicateFittedObjects(fittedObjects, structure, 24);
+      pipelineMode +=
+        settings.vlm.provider === 'builtin' ? ' + 内置云端视觉模型' : ' + 云端 VLM 语义增强';
     } catch (err) {
       console.warn('VLM refinement failed:', err);
+      vlmError = err instanceof Error ? err.message : '云端识别请求失败';
     }
   }
 
@@ -1316,6 +1305,7 @@ export async function reconstructAndFitRoom(
     roomType,
     summary,
     pipelineMode,
+    vlmError,
     pointCloud,
     trajectory,
     structure,

@@ -7,6 +7,8 @@ import type {
   RawKeyframe,
   ScanSettings,
 } from '../types';
+import { PAN_CLOCKWISE, pickEvenIndices, yawDeltaFromFlow } from './panGeometry';
+import { isCloudVlmConfigured } from './vlmRequest';
 
 export interface FrameVisionResult {
   keyframe: RawKeyframe;
@@ -801,13 +803,6 @@ export async function estimateAiDepthMap(
   }
 }
 
-function hasCloudVlmConfigured(settings: ScanSettings): boolean {
-  return (
-    settings.vlm.enabled &&
-    (settings.vlm.provider === 'builtin' || Boolean(settings.vlm.apiKey.trim()))
-  );
-}
-
 async function loadAiPipelines(
   settings: ScanSettings,
   onProgress?: (p: PipelineProgress) => void
@@ -820,7 +815,7 @@ async function loadAiPipelines(
     };
   }
 
-  const cloudVlmActive = hasCloudVlmConfigured(settings);
+  const cloudVlmActive = isCloudVlmConfigured(settings.vlm);
 
   try {
     onProgress?.({
@@ -905,7 +900,9 @@ export async function processKeyframesVision(
   onProgress?: (p: PipelineProgress) => void
 ): Promise<{ frames: FrameVisionResult[]; pipelineMode: string }> {
   const { depthPipe, detectPipe, modeLabel } = await loadAiPipelines(settings, onProgress);
-  const cloudVlmActive = hasCloudVlmConfigured(settings);
+  const cloudVlmActive = isCloudVlmConfigured(settings.vlm);
+  // Photos are taken clockwise, as the capture instructions ask; videos carry a measured direction
+  const panDirection = keyframes[0]?.panDirection ?? PAN_CLOCKWISE;
 
   const flowW = 160;
   const flowH = 120;
@@ -952,18 +949,19 @@ export async function processKeyframesVision(
       } else if (settings.scanMotion === 'pan360') {
         // Uniform 360° angular distribution for multi-photo / panorama sweeps
         // (optical flow block search saturates on >15° jumps between discrete photos)
-        const uniformYaw = (i / Math.max(1, totalFrames)) * Math.PI * 2;
+        const uniformYaw = panDirection * (i / Math.max(1, totalFrames)) * Math.PI * 2;
         const fovRad = (66 * Math.PI) / 180;
-        const measuredDyaw = (-flow.medianDx / flowW) * fovRad;
+        const measuredDyaw = yawDeltaFromFlow(flow.medianDx, flowW, 66, aspect);
         const tinyRefine = totalFrames > 14 ? clamp(measuredDyaw * 0.25, -0.05, 0.05) : 0;
         yaw = uniformYaw + tinyRefine;
         const dpitch = (flow.medianDy / flowH) * fovRad * 0.2;
         pitch = clamp(pitch * 0.8 + (-0.09 + dpitch) * 0.2, -0.35, 0.2);
       } else {
         const fovRad = (66 * Math.PI) / 180;
-        const measuredDyaw = (-flow.medianDx / flowW) * fovRad * 1.18;
+        const measuredDyaw = yawDeltaFromFlow(flow.medianDx, flowW, 66, aspect);
         const baseStep = (Math.PI * 2) / Math.max(4, totalFrames);
-        const dyaw = Math.abs(measuredDyaw) > baseStep * 0.45 ? measuredDyaw : baseStep;
+        const dyaw =
+          Math.abs(measuredDyaw) > baseStep * 0.45 ? measuredDyaw : panDirection * baseStep;
         yaw += dyaw;
         const dpitch = (flow.medianDy / flowH) * fovRad * 0.4;
         pitch = clamp(pitch * 0.75 + dpitch, -0.45, 0.3);
@@ -971,9 +969,9 @@ export async function processKeyframesVision(
 
       if (settings.scanMotion === 'walk') {
         const stepMeters = 0.28;
-        const moveHeading = yaw + Math.PI / 2;
-        posX = (posX + Math.sin(moveHeading) * stepMeters) * 0.96;
-        posZ = (posZ - Math.cos(moveHeading) * stepMeters) * 0.96;
+        // Side-step along the camera's right vector
+        posX = (posX + Math.cos(yaw) * stepMeters) * 0.96;
+        posZ = (posZ - Math.sin(yaw) * stepMeters) * 0.96;
       } else {
         posX = Math.sin(yaw * 0.6) * 0.18;
         posZ = Math.cos(yaw * 0.6) * 0.16;
@@ -1092,11 +1090,7 @@ export async function processKeyframesVision(
  * and sends it to /api/vlm-identify for Cloud VLM semantic refinement.
  */
 export async function buildContactSheetBase64(keyframes: RawKeyframe[]): Promise<string> {
-  const step = Math.max(1, Math.floor(keyframes.length / 6));
-  const picks: RawKeyframe[] = [];
-  for (let i = 0; i < keyframes.length && picks.length < 6; i += step) {
-    picks.push(keyframes[i]);
-  }
+  const picks = pickEvenIndices(keyframes.length, 6).map((i) => keyframes[i]);
   const cols = Math.min(3, picks.length);
   const rows = Math.ceil(picks.length / cols);
   const tileW = 360;
