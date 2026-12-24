@@ -36,3 +36,11 @@ export function pickEvenIndices(count: number, max: number): number[] {
   const n = Math.min(count, max);
   return Array.from({ length: n }, (_, i) => Math.floor((i * count) / n));
 }
+
+const LONG_SIDE_FOV_DEG = 66;
+
+/** Vertical field of view of a typical phone main camera, whose long image side spans ~66 deg. */
+export function verticalFovDeg(aspect: number): number {
+  if (aspect <= 1) return LONG_SIDE_FOV_DEG;
+  return (2 * Math.atan(Math.tan((LONG_SIDE_FOV_DEG * Math.PI) / 360) / aspect) * 180) / Math.PI;
+}

@@ -22,10 +22,12 @@ import {
 } from 'lucide-react';
 import { DualViewport3D, type PointColorMode, type ViewLayoutMode } from './components/DualViewport3D';
 import { LiveScanView } from './components/LiveScanView';
+import { RoomSizeEditor } from './components/RoomSizeEditor';
 import { ScanModal } from './components/ScanModal';
 import { VlmSettingsModal } from './components/VlmSettingsModal';
 import { createDemoRoomScan } from './engine/demoRoom';
 import { exportFittedRoomGLB, exportPointCloudPLY, exportRoomJSON } from './engine/exporters';
+import { resizeScan } from './engine/roomFitter';
 import { deleteSavedScan, listSavedScans, saveScanToLocal } from './engine/storage';
 import type { RoomScanResult, ScanSettings } from './types';
 
@@ -168,6 +170,13 @@ export function App() {
       await saveScanToLocal(nextScan);
       setSavedScans(await listSavedScans());
     }
+  };
+
+  const handleCalibrateSize = async (size: { width: number; depth: number; height: number }) => {
+    const nextScan = resizeScan(activeScan, size, 'user');
+    setActiveScan(nextScan);
+    await saveScanToLocal(nextScan);
+    setSavedScans(await listSavedScans());
   };
 
   const togglePlayReplay = () => {
@@ -347,6 +356,11 @@ export function App() {
               <span>{activeScan.structure.width}m × {activeScan.structure.depth}m × {activeScan.structure.height}m</span>
               <span>{(activeScan.structure.width * activeScan.structure.depth).toFixed(1)} m²</span>
             </div>
+            <RoomSizeEditor
+              key={activeScan.id}
+              scan={activeScan}
+              onCalibrate={handleCalibrateSize}
+            />
             <p className="summary-text">{activeScan.summary}</p>
             <div className="pipeline-tag">{activeScan.pipelineMode}</div>
             {activeScan.vlmError && (

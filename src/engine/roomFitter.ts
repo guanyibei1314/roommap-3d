@@ -11,6 +11,14 @@ import type {
 import { VoxelPointCloud } from './voxelCloud';
 import { isCloudVlmConfigured, requestVlm } from './vlmRequest';
 import {
+  ASSUMED_ROOM,
+  metricDepthFromRoom,
+  solveRoomBox,
+  type DisparityFrame,
+  type RoomSolution,
+} from './roomSolver';
+import type { ResizableScan } from './roomSize';
+import {
   buildContactSheetBase64,
   computeDepthEdgeMask,
   type FrameVisionResult,
@@ -246,309 +254,151 @@ export function createDefaultRoomStructure(width = 4.2, depth = 3.6, height = 2.
     center: [0, 0],
     rotationY: 0,
     walls: buildRoomWalls(w, d, h),
+    sizeSource: 'assumed',
   };
 }
 
-/**
- * Builds a smoothed 1D spatial density histogram on upper-wall points and detects
- * the OUTERMOST significant wall peaks on `-` and `+` sides (ignoring inner furniture fronts).
- */
-function findWallPeaks1D(
-  values: number[],
-  fallbackHalf: number
-): { minWall: number; maxWall: number; hasNeg: boolean; hasPos: boolean } {
-  if (values.length < 24) {
-    return { minWall: -fallbackHalf, maxWall: fallbackHalf, hasNeg: false, hasPos: false };
-  }
+/** Above this the box model does not describe the images (wrong poses, not a box-shaped room...). */
+const MAX_SOLVER_COST = 0.5;
+const MIN_ERROR_PCT = 15;
 
-  const binSize = 0.1;
-  const minRange = -4.6;
-  const numBins = 92; // -4.6m .. +4.6m
-  const hist = new Float32Array(numBins);
-
-  for (let i = 0; i < values.length; i++) {
-    const b = Math.floor((values[i] - minRange) / binSize);
-    if (b >= 0 && b < numBins) hist[b] += 1;
-  }
-
-  const smooth = new Float32Array(numBins);
-  for (let i = 0; i < numBins; i++) {
-    const l = i > 0 ? hist[i - 1] : hist[i];
-    const r = i < numBins - 1 ? hist[i + 1] : hist[i];
-    smooth[i] = 0.25 * l + 0.5 * hist[i] + 0.25 * r;
-  }
-
-  const negLimitBin = Math.floor((-0.8 - minRange) / binSize); // 38
-  const posStartBin = Math.floor((0.8 - minRange) / binSize); // 54
-
-  let negMax = 0;
-  let posMax = 0;
-  for (let i = 3; i <= negLimitBin; i++) {
-    if (smooth[i] > negMax) negMax = smooth[i];
-  }
-  for (let i = posStartBin; i < numBins - 3; i++) {
-    if (smooth[i] > posMax) posMax = smooth[i];
-  }
-
-  const minCount = Math.max(3, values.length * 0.01);
-  let negBin = -1;
-  if (negMax >= minCount) {
-    const thresh = Math.max(minCount, negMax * 0.26);
-    for (let i = 3; i <= negLimitBin; i++) {
-      if (smooth[i] >= thresh && smooth[i] >= smooth[i - 1] && smooth[i] >= smooth[i + 1]) {
-        negBin = i;
-        break;
-      }
-    }
-    if (negBin < 0) {
-      let best = negLimitBin;
-      for (let i = 3; i <= negLimitBin; i++) {
-        if (smooth[i] > smooth[best]) best = i;
-      }
-      negBin = best;
-    }
-  }
-
-  let posBin = -1;
-  if (posMax >= minCount) {
-    const thresh = Math.max(minCount, posMax * 0.26);
-    for (let i = numBins - 4; i >= posStartBin; i--) {
-      if (smooth[i] >= thresh && smooth[i] >= smooth[i - 1] && smooth[i] >= smooth[i + 1]) {
-        posBin = i;
-        break;
-      }
-    }
-    if (posBin < 0) {
-      let best = posStartBin;
-      for (let i = posStartBin; i < numBins - 3; i++) {
-        if (smooth[i] > smooth[best]) best = i;
-      }
-      posBin = best;
-    }
-  }
-
-  const q08 = clamp(quantile(values, 0.08), -3.25, -1.25);
-  const q92 = clamp(quantile(values, 0.92), 1.25, 3.25);
-
-  const hasNeg = negBin >= 0;
-  const hasPos = posBin >= 0;
-  const minWall = hasNeg ? clamp(minRange + (negBin + 0.5) * binSize, -3.35, -1.25) : q08;
-  const maxWall = hasPos ? clamp(minRange + (posBin + 0.5) * binSize, 1.25, 3.35) : q92;
-
-  return { minWall, maxWall, hasNeg, hasPos };
-}
-
-export function estimateManhattanOrientation(xs: number[], zs: number[]): number {
-  if (xs.length < 50) return 0;
-  let bestAngle = 0;
-  let bestScore = -Infinity;
-
-  const step = Math.max(1, Math.floor(xs.length / 450));
-  const numBins = 64;
-  const hx = new Uint16Array(numBins);
-  const hz = new Uint16Array(numBins);
-
-  for (let deg = -45; deg <= 45; deg += 3) {
-    const rad = (deg * Math.PI) / 180;
-    const cos = Math.cos(rad);
-    const sin = Math.sin(rad);
-    hx.fill(0);
-    hz.fill(0);
-    const rx: number[] = [];
-    const rz: number[] = [];
-
-    for (let i = 0; i < xs.length; i += step) {
-      const tx = xs[i] * cos - zs[i] * sin;
-      const tz = xs[i] * sin + zs[i] * cos;
-      rx.push(tx);
-      rz.push(tz);
-      const bx = Math.floor((tx + 4.5) / 0.14);
-      const bz = Math.floor((tz + 4.5) / 0.14);
-      if (bx >= 0 && bx < numBins) hx[bx]++;
-      if (bz >= 0 && bz < numBins) hz[bz]++;
-    }
-
-    let sharpness = 0;
-    for (let b = 0; b < numBins; b++) {
-      sharpness += hx[b] * hx[b] + hz[b] * hz[b];
-    }
-    const w = Math.max(1.8, quantile(rx, 0.9) - quantile(rx, 0.1));
-    const d = Math.max(1.8, quantile(rz, 0.9) - quantile(rz, 0.1));
-    const score = sharpness / Math.sqrt(w * d);
-    if (score > bestScore) {
-      bestScore = score;
-      bestAngle = rad;
-    }
-  }
-  return bestAngle;
-}
-
-export interface RoomFitResult {
+export interface MeasuredRoom {
+  solution: RoomSolution;
   structure: RoomStructure;
-  rawFloorY: number;
-  alignRot: number;
-  centerX: number;
-  centerZ: number;
+}
+
+/** Measures the room from raw depth-network output, or returns `null` if that is not possible. */
+export function measureRoom(
+  frames: DisparityFrame[],
+  scanMotion: ScanSettings['scanMotion']
+): MeasuredRoom | null {
+  // Walking scans have no real position tracking, so their poses cannot be trusted for this
+  if (scanMotion !== 'pan360') return null;
+  const solution = solveRoomBox(frames);
+  if (!solution || solution.cost > MAX_SOLVER_COST) return null;
+  const { box } = solution;
+  const structure = createDefaultRoomStructure(
+    box.maxX - box.minX,
+    box.maxZ - box.minZ,
+    solution.heightObserved ? box.height : ASSUMED_ROOM.box.height
+  );
+  structure.sizeSource = 'depth';
+  structure.heightMeasured = solution.heightObserved;
+  structure.sizeErrorPct = Math.round(
+    Math.max(MIN_ERROR_PCT, solution.scaleUncertainty * 100, 15 + (solution.cost - 0.35) * 100)
+  );
+  return { solution, structure };
+}
+
+/** Ceiling points are left out so the room can be viewed from above. */
+export function visibleTopY(ceilingY: number): number {
+  return ceilingY - 0.06;
+}
+
+/** Unprojects a depth map into the voxel grid, skipping depth edges. */
+export function fuseDepthFrame(
+  cloud: VoxelPointCloud,
+  frame: {
+    depthMap: Float32Array;
+    rgba: Uint8ClampedArray;
+    width: number;
+    height: number;
+    pose: CameraPose;
+    aspect: number;
+    frameIdx: number;
+  },
+  options: { stride: number; weight: number; topY: number }
+): void {
+  const { depthMap, rgba, width, height, pose, aspect } = frame;
+  const { stride, weight, topY } = options;
+  const edgeMask = computeDepthEdgeMask(depthMap, width, height, 0.14);
+  const frameIdx = Math.min(65535, frame.frameIdx);
+  for (let y = Math.max(2, Math.floor(height * 0.08)); y < height - 2; y += stride) {
+    for (let x = 2; x < width - 2; x += stride) {
+      const idx = y * width + x;
+      if (edgeMask[idx] === 1) continue;
+      const d = depthMap[idx];
+      if (d < 0.5 || d > 11) continue;
+      const [wx, wy, wz] = unprojectPoint((x + 0.5) / width, (y + 0.5) / height, d, pose, aspect);
+      if (wy < -0.05 || wy > topY) continue;
+      const c = idx * 4;
+      cloud.addPoint(
+        wx,
+        Math.max(0, wy),
+        wz,
+        rgba[c] / 255,
+        rgba[c + 1] / 255,
+        rgba[c + 2] / 255,
+        frameIdx,
+        weight
+      );
+    }
+  }
 }
 
 /**
- * Fits floor level, Manhattan orientation, center offset, and 4 enclosing walls from a point buffer.
- * Uses the upper wall band (`1.45m < y < 2.45m`) for X/Z peak histograms so inner furniture never shrinks room bounds.
+ * Stretches a finished scan to the given room size. Furniture keeps its own size (it comes from
+ * typical dimensions, not from the room scale) and is re-snapped to the walls.
  */
-export function fitRoomStructureFromPoints(
-  positions: ArrayLike<number>,
-  pointCount: number,
-  options?: {
-    estimateRotation?: boolean;
-    symmetricOrigin?: boolean;
-    prevStructure?: RoomStructure;
-    vlmRoomHint?: { width?: number; depth?: number };
+export function resizeScan<T extends ResizableScan>(
+  scan: T,
+  size: { width?: number; depth?: number; height?: number },
+  sizeSource: NonNullable<RoomStructure['sizeSource']>
+): T {
+  const old = scan.structure;
+  const structure = createDefaultRoomStructure(
+    size.width ?? old.width,
+    size.depth ?? old.depth,
+    size.height ?? old.height
+  );
+  structure.sizeSource = sizeSource;
+  structure.heightMeasured = size.height !== undefined || old.heightMeasured;
+  const sx = structure.width / old.width;
+  const sy = structure.height / old.height;
+  const sz = structure.depth / old.depth;
+
+  const positions = new Float32Array(scan.pointCloud.positions);
+  for (let i = 0; i < positions.length; i += 3) {
+    positions[i] *= sx;
+    positions[i + 1] *= sy;
+    positions[i + 2] *= sz;
   }
-): RoomFitResult {
-  const estimateRotation = options?.estimateRotation ?? true;
-  const symmetricOrigin = options?.symmetricOrigin ?? false;
-  const prev = options?.prevStructure;
-  const vlmHint = options?.vlmRoomHint;
-
-  const stride = Math.max(1, Math.floor(pointCount / 3600));
-  const sampledY: number[] = [];
-  for (let i = 0; i < pointCount; i += stride) {
-    const y = positions[i * 3 + 1];
-    if (Number.isFinite(y)) sampledY.push(y);
-  }
-
-  let rawFloorY = 0;
-  if (sampledY.length > 40) {
-    const yBins = new Uint16Array(30);
-    for (let i = 0; i < sampledY.length; i++) {
-      const b = Math.floor((sampledY[i] + 0.6) / 0.05);
-      if (b >= 0 && b < 30) yBins[b]++;
-    }
-    let bestBin = -1;
-    let bestCnt = 0;
-    for (let b = 0; b < 22; b++) {
-      if (yBins[b] > bestCnt) {
-        bestCnt = yBins[b];
-        bestBin = b;
-      }
-    }
-    rawFloorY =
-      bestBin >= 0 && bestCnt >= sampledY.length * 0.04
-        ? -0.6 + (bestBin + 0.5) * 0.05
-        : quantile(sampledY, 0.07);
-    if (symmetricOrigin) {
-      rawFloorY = clamp(rawFloorY, -0.22, 0.22);
-    }
-  }
-
-  const rawCeilY = sampledY.length > 40 ? quantile(sampledY, 0.95) : 2.7;
-  let roomHeight = clamp(rawCeilY - rawFloorY, 2.55, 3.2);
-
-  // Prefer upper wall band (1.45m..2.45m) which is mostly clear of beds/desks/chairs
-  const upperXs: number[] = [];
-  const upperZs: number[] = [];
-  const fullXs: number[] = [];
-  const fullZs: number[] = [];
-  const upperMaxY = Math.min(2.45, roomHeight - 0.1);
-
-  for (let i = 0; i < pointCount; i += stride) {
-    const ny = positions[i * 3 + 1] - rawFloorY;
-    if (ny > 1.45 && ny < upperMaxY) {
-      upperXs.push(positions[i * 3]);
-      upperZs.push(positions[i * 3 + 2]);
-    }
-    if (ny > 0.45 && ny < roomHeight - 0.15) {
-      fullXs.push(positions[i * 3]);
-      fullZs.push(positions[i * 3 + 2]);
-    }
-  }
-
-  const wallXs = upperXs.length >= 80 ? upperXs : fullXs;
-  const wallZs = upperZs.length >= 80 ? upperZs : fullZs;
-
-  const alignRot = estimateRotation ? estimateManhattanOrientation(wallXs, wallZs) : 0;
-  const cosA = Math.cos(alignRot);
-  const sinA = Math.sin(alignRot);
-
-  const rotXs: number[] = [];
-  const rotZs: number[] = [];
-  if (alignRot === 0) {
-    for (let i = 0; i < wallXs.length; i++) {
-      rotXs.push(wallXs[i]);
-      rotZs.push(wallZs[i]);
-    }
-  } else {
-    for (let i = 0; i < wallXs.length; i++) {
-      rotXs.push(wallXs[i] * cosA - wallZs[i] * sinA);
-      rotZs.push(wallXs[i] * sinA + wallZs[i] * cosA);
-    }
-  }
-
-  const peakX = findWallPeaks1D(rotXs, (prev?.width ?? 4.2) / 2);
-  const peakZ = findWallPeaks1D(rotZs, (prev?.depth ?? 3.6) / 2);
-
-  let centerX = 0;
-  let centerZ = 0;
-  let roomWidth: number;
-  let roomDepth: number;
-
-  if (symmetricOrigin) {
-    const rawW =
-      peakX.hasNeg && peakX.hasPos
-        ? peakX.maxWall - peakX.minWall
-        : 2 * Math.max(Math.abs(peakX.minWall), Math.abs(peakX.maxWall));
-    const rawD =
-      peakZ.hasNeg && peakZ.hasPos
-        ? peakZ.maxWall - peakZ.minWall
-        : 2 * Math.max(Math.abs(peakZ.minWall), Math.abs(peakZ.maxWall));
-    roomWidth = clamp(rawW, 2.8, 6.5);
-    roomDepth = clamp(rawD, 2.8, 6.5);
-
-    if (vlmHint?.width && Number.isFinite(vlmHint.width)) {
-      roomWidth = clamp(roomWidth * 0.68 + clamp(vlmHint.width, 2.8, 6.5) * 0.32, 2.8, 6.5);
-    }
-    if (vlmHint?.depth && Number.isFinite(vlmHint.depth)) {
-      roomDepth = clamp(roomDepth * 0.68 + clamp(vlmHint.depth, 2.8, 6.5) * 0.32, 2.8, 6.5);
-    }
-
-    if (prev) {
-      roomWidth = prev.width * 0.68 + roomWidth * 0.32;
-      roomDepth = prev.depth * 0.68 + roomDepth * 0.32;
-      roomHeight = prev.height * 0.75 + roomHeight * 0.25;
-    }
-  } else {
-    centerX = (peakX.minWall + peakX.maxWall) / 2;
-    centerZ = (peakZ.minWall + peakZ.maxWall) / 2;
-    roomWidth = clamp(peakX.maxWall - peakX.minWall, 2.8, 6.5);
-    roomDepth = clamp(peakZ.maxWall - peakZ.minWall, 2.8, 6.5);
-
-    if (vlmHint?.width && Number.isFinite(vlmHint.width)) {
-      roomWidth = clamp(roomWidth * 0.72 + clamp(vlmHint.width, 2.8, 6.5) * 0.28, 2.8, 6.5);
-    }
-    if (vlmHint?.depth && Number.isFinite(vlmHint.depth)) {
-      roomDepth = clamp(roomDepth * 0.72 + clamp(vlmHint.depth, 2.8, 6.5) * 0.28, 2.8, 6.5);
-    }
-  }
-
-  const w = Number(roomWidth.toFixed(2));
-  const d = Number(roomDepth.toFixed(2));
-  const h = Number(roomHeight.toFixed(2));
-
+  const moved = scan.objects.map((o) => ({
+    ...o,
+    position: [o.position[0] * sx, o.position[1], o.position[2] * sz] as [number, number, number],
+    size: [...o.size] as [number, number, number],
+    distanceM:
+      typeof o.distanceM === 'number'
+        ? Number((o.distanceM * Math.sqrt(sx * sz)).toFixed(2))
+        : undefined,
+  }));
   return {
-    structure: {
-      width: w,
-      depth: d,
-      height: h,
-      floorY: 0,
-      center: [0, 0],
-      rotationY: 0,
-      walls: buildRoomWalls(w, d, h),
-    },
-    rawFloorY,
-    alignRot,
-    centerX,
-    centerZ,
+    ...scan,
+    structure,
+    pointCloud: { ...scan.pointCloud, positions },
+    trajectory: scan.trajectory.map((p) => ({
+      ...p,
+      position: [p.position[0] * sx, p.position[1], p.position[2] * sz] as [number, number, number],
+    })),
+    objects: refineRoomLayout(moved, structure),
   };
+}
+
+/** Applies a vision model's guess of the floor size, if it made one. */
+export function applyVlmRoomHint<T extends ResizableScan>(
+  scan: T,
+  hint: { width?: number; depth?: number }
+): T {
+  if (scan.structure.sizeSource !== 'assumed' || (!hint.width && !hint.depth)) return scan;
+  return resizeScan(scan, hint, 'vlm');
+}
+
+export function parseVlmRoomHint(data: any): { width?: number; depth?: number } {
+  const valid = (v: unknown) => {
+    const n = Number(v);
+    return n >= 2 && n <= 9 ? n : undefined;
+  };
+  return { width: valid(data?.estRoomWidthM), depth: valid(data?.estRoomDepthM) };
 }
 
 export interface Raw3DCandidate {
@@ -1039,7 +889,7 @@ export function deduplicateFittedObjects(
 }
 
 export async function reconstructAndFitRoom(
-  frames: FrameVisionResult[],
+  inputFrames: FrameVisionResult[],
   pipelineMode: string,
   settings: ScanSettings,
   title: string
@@ -1047,36 +897,52 @@ export async function reconstructAndFitRoom(
   const voxelCloud = new VoxelPointCloud(0.045, 52000);
   const rawObjects: Raw3DCandidate[] = [];
 
+  const toDisparityFrame = (fr: FrameVisionResult): DisparityFrame | null =>
+    fr.disparity
+      ? {
+          pose: fr.pose,
+          aspect: fr.keyframe.width / Math.max(1, fr.keyframe.height),
+          disparity: fr.disparity,
+          width: fr.depthWidth,
+          height: fr.depthHeight,
+        }
+      : null;
+  const measured = measureRoom(
+    inputFrames.map(toDisparityFrame).filter((f): f is DisparityFrame => f !== null),
+    settings.scanMotion
+  );
+  // Once the room is known, depth is re-derived from it; frames without AI depth only know the
+  // assumed room and would contradict it
+  const frames = !measured
+    ? inputFrames
+    : inputFrames.flatMap((fr) => {
+        const source = toDisparityFrame(fr);
+        const metric = source && metricDepthFromRoom(source, measured.solution);
+        return metric ? [{ ...fr, depthMap: metric.depth, pose: metric.pose }] : [];
+      });
+
+  const { box } = measured?.solution ?? ASSUMED_ROOM;
+  const structure = measured?.structure ?? createDefaultRoomStructure();
+  const topY = visibleTopY(Math.min(box.height, structure.height));
+  const alignRot = box.rotation;
+  const cx = (box.minX + box.maxX) / 2;
+  const cz = (box.minZ + box.maxZ) / 2;
+  const cosA = Math.cos(alignRot);
+  const sinA = Math.sin(alignRot);
+  const halfW = structure.width / 2;
+  const halfD = structure.depth / 2;
+
   for (const fr of frames) {
     const { depthMap, depthWidth: dw, depthHeight: dh, pose, keyframe } = fr;
     const aspect = keyframe.width / Math.max(1, keyframe.height);
     const rgba = await sampleRgbaGrid(keyframe.dataUrl, dw, dh);
-    const edgeMask = computeDepthEdgeMask(depthMap, dw, dh, 0.14);
-
     const targetPerFrame = Math.max(1100, Math.floor(32000 / Math.max(1, frames.length)));
     const stride = Math.max(2, Math.round(Math.sqrt((dw * dh) / targetPerFrame)));
-    const yMin = Math.max(2, Math.floor(dh * 0.08)); // skip ceiling glare top strip
-
-    for (let y = yMin; y < dh - 2; y += stride) {
-      for (let x = 2; x < dw - 2; x += stride) {
-        const idx = y * dw + x;
-        if (edgeMask[idx] === 1) continue;
-        const d = depthMap[idx];
-        if (d < 0.65 || d > 5.0) continue;
-        const [wx, wy, wz] = unprojectPoint((x + 0.5) / dw, (y + 0.5) / dh, d, pose, aspect);
-        if (wy < -0.05 || wy > 2.65) continue;
-        const p = idx * 4;
-        voxelCloud.addPoint(
-          wx,
-          clamp(wy, 0, 2.65),
-          wz,
-          rgba[p] / 255,
-          rgba[p + 1] / 255,
-          rgba[p + 2] / 255,
-          fr.keyframe.index
-        );
-      }
-    }
+    fuseDepthFrame(
+      voxelCloud,
+      { depthMap, rgba, width: dw, height: dh, pose, aspect, frameIdx: keyframe.index },
+      { stride, weight: 1, topY }
+    );
 
     const fovRad = (pose.fovDeg * Math.PI) / 180;
     const tanHalfY = Math.tan(fovRad / 2);
@@ -1109,17 +975,6 @@ export async function reconstructAndFitRoom(
     }
   }
 
-  const rawView = voxelCloud.getRawPositionsView();
-  let { structure, rawFloorY, alignRot, centerX: cx, centerZ: cz } = fitRoomStructureFromPoints(
-    rawView.positions,
-    rawView.count,
-    { estimateRotation: true, symmetricOrigin: false }
-  );
-  let cosA = Math.cos(alignRot);
-  let sinA = Math.sin(alignRot);
-  let halfW = structure.width / 2;
-  let halfD = structure.depth / 2;
-
   const trajectory: CameraPose[] = frames.map((fr) => {
     const [px, py, pz] = fr.pose.position;
     const rx = px * cosA - pz * sinA - cx;
@@ -1128,7 +983,7 @@ export async function reconstructAndFitRoom(
       ...fr.pose,
       position: [
         clamp(rx, -halfW + 0.35, halfW - 0.35),
-        clamp(py - rawFloorY, 0.95, 1.75),
+        clamp(py, 0.95, 1.75),
         clamp(rz, -halfD + 0.35, halfD - 0.35),
       ],
       yaw: fr.pose.yaw - alignRot,
@@ -1141,7 +996,7 @@ export async function reconstructAndFitRoom(
     return {
       ...c,
       x: clamp(rx, -halfW + 0.25, halfW - 0.25),
-      y: Math.max(0, c.y - rawFloorY),
+      y: Math.max(0, c.y),
       z: clamp(rz, -halfD + 0.25, halfD - 0.25),
       yaw: c.yaw - alignRot,
     };
@@ -1152,6 +1007,7 @@ export async function reconstructAndFitRoom(
   let summary = '';
 
   let vlmError: string | undefined;
+  let vlmRoomHint: { width?: number; depth?: number } = {};
 
   if (isCloudVlmConfigured(settings.vlm) && frames.length > 0) {
     try {
@@ -1170,30 +1026,7 @@ export async function reconstructAndFitRoom(
       if (vlmData.roomType) roomType = String(vlmData.roomType);
       if (vlmData.summary) summary = String(vlmData.summary);
 
-      const vlmRoomW = Number(vlmData.estRoomWidthM);
-      const vlmRoomD = Number(vlmData.estRoomDepthM);
-      if (
-        (Number.isFinite(vlmRoomW) && vlmRoomW >= 2.0 && vlmRoomW <= 9.0) ||
-        (Number.isFinite(vlmRoomD) && vlmRoomD >= 2.0 && vlmRoomD <= 9.0)
-      ) {
-        const refit = fitRoomStructureFromPoints(rawView.positions, rawView.count, {
-          estimateRotation: true,
-          symmetricOrigin: false,
-          vlmRoomHint: {
-            width: Number.isFinite(vlmRoomW) ? vlmRoomW : undefined,
-            depth: Number.isFinite(vlmRoomD) ? vlmRoomD : undefined,
-          },
-        });
-        structure = refit.structure;
-        rawFloorY = refit.rawFloorY;
-        alignRot = refit.alignRot;
-        cx = refit.centerX;
-        cz = refit.centerZ;
-        cosA = Math.cos(alignRot);
-        sinA = Math.sin(alignRot);
-        halfW = structure.width / 2;
-        halfD = structure.depth / 2;
-      }
+      vlmRoomHint = parseVlmRoomHint(vlmData);
 
       if (Array.isArray(vlmData.refinedObjects)) {
         for (const ref of vlmData.refinedObjects) {
@@ -1288,17 +1121,17 @@ export async function reconstructAndFitRoom(
     }
   }
 
-  const pointCloud = voxelCloud.exportTransformed(cosA, sinA, cx, cz, rawFloorY, 1, {
+  const pointCloud = voxelCloud.exportTransformed(cosA, sinA, cx, cz, 0, 1, {
     maxHalfW: halfW + 0.25,
     maxHalfD: halfD + 0.25,
-    maxY: 2.65,
+    maxY: topY,
   });
 
   if (!summary) {
-    summary = `估算空间约 ${structure.width}m × ${structure.depth}m × ${structure.height}m，共融合 ${pointCloud.count.toLocaleString()} 个体素 3D 点云，拟合出 ${fittedObjects.length} 个语义物体。`;
+    summary = `共融合 ${pointCloud.count.toLocaleString()} 个体素 3D 点云，拟合出 ${fittedObjects.length} 个语义物体。`;
   }
 
-  return {
+  const result: RoomScanResult = {
     id: `scan-${Date.now()}`,
     title,
     createdAt: Date.now(),
@@ -1317,4 +1150,5 @@ export async function reconstructAndFitRoom(
       depthPreviewUrl: f.depthPreviewUrl,
     })),
   };
+  return applyVlmRoomHint(result, vlmRoomHint);
 }

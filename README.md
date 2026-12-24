@@ -35,12 +35,12 @@
 - **实时边走边建图（Live Mapping）**：直接调用手机后置摄像头与陀螺仪/加速度计，移动镜头即可实时看到真彩点云、拟合墙体与识别出的家具白模同步生长；无摄像头设备也可一键切换内置 **3D 虚拟卧室模拟流** 体验完整链路。
 - **内置免配置云端视觉大模型**：后端基于 **Cloudflare Workers AI**（默认 `@cf/google/gemma-4-26b-a4b-it`，自动回退 `@cf/mistralai/mistral-small-3.1-24b-instruct`），开箱即用无需填写 API Key；同时保留可选的自定义 Gemini / OpenAI 兼容接口配置。
 - **清晰的 3D 体素融合点云**：
-  - 端侧后台自动加载 **Depth Anything V2 Small (q8)** 并结合地平面针孔几何标定真实米级尺度，离线/弱网环境自动无缝回退至平面几何光流 DfM。
+  - 端侧后台自动加载 **Depth Anything V2 Small (q8)** 估计深度。离线/弱网环境回退至平面几何光流 DfM，此模式只能把画面贴到默认尺寸的房间上，**不能测量尺寸**。
   - 深度梯度边缘掩码自动过滤前景与背景间的飞点拉丝。
   - 4.5cm 空间哈希体素网格（`VoxelPointCloud`）实时去重均值融合，并剔除孤立悬浮噪点。
   - GPU 着色器支持**随视角动态切开前墙**，旋转任意角度都不会遮挡室内视野。
 - **建筑级参数化白模与空间距离感**：
-  - 墙体峰值直方图与曼哈顿主方向对齐，自动恢复房间长宽高。
+  - 扫描结束后用全部深度帧联合求解房间长宽高（以约 1.35 m 的手持高度为尺度基准），并标注误差范围；测不准或无法测量时会明确提示，可随时输入实际尺寸校准。竖屏、原地转满一圈效果最好。
   - 融合云端 VLM 输出的估算距离（`distanceM`）、摆放关系（靠墙 / 墙角 / 桌面 / 中央）与真实尺寸，自动屏蔽窗户/挂画/地毯等非家具误建，并将家具按旋转后真实尺寸贴墙对齐、防碰撞穿模。
   - 三点建筑泥塑布光、墙厚与踢脚线、柔和落地接触阴影、随视角动态切墙、外圈 **宽 / 深 / 高** 3D 尺规、地面虚线距离尺，以及 **透视 / 俯视 / 内景** 一键视角切换。
 - **多模式输入与多格式导出**：除实时建图外，还支持上传扫房视频、现场引导拍照与多图拼建；扫描结果本地持久化存储在 IndexedDB，支持搜索定位、重命名、空间两点测距，以及导出 **`.GLB` / `.PLY` / `.JSON`**。
@@ -50,8 +50,8 @@
 | 模块 | 实现说明 |
 | --- | --- |
 | **前端界面与 3D 渲染** | React 19 + TypeScript + Vite 7 + Three.js 0.180（双同步 WebGL 视口、GPU 点云切墙着色器、参数化家具建模） |
-| **端侧视觉与深度** | `@huggingface/transformers`（Depth Anything V2 Small q8）+ 平面光流 DfM + 深度边缘掩码 + 地平面逆深度标定 |
-| **空间重建与布局拟合** | `VoxelPointCloud`（4.5cm 3D 体素融合）+ 墙面密度峰值直方图 + 家具贴墙对齐 / 碰撞分离 / 桌面吸附 |
+| **端侧视觉与深度** | `@huggingface/transformers`（Depth Anything V2 Small q8）+ 平面光流 DfM + 深度边缘掩码 |
+| **空间重建与布局拟合** | `VoxelPointCloud`（4.5cm 3D 体素融合）+ 多帧视差联合房间求解 + 家具贴墙对齐 / 碰撞分离 / 桌面吸附 |
 | **云端空间 VLM 后端** | Cloudflare Workers（Static Assets + Workers AI 绑定）及本地 Express 5 服务（`server.js`） |
 
 ### 目录结构
@@ -76,9 +76,10 @@
     │   └── VlmSettingsModal.tsx      # 内置免配置 VLM 与高级自定义接口设置
     └── engine/
         ├── liveMapper.ts             # LiveRoomMapper 实时增量建图引擎
-        ├── visionAI.ts               # Depth Anything V2 地平面标定、平面光流 DfM 与飞点掩码
+        ├── visionAI.ts               # Depth Anything V2 推理、平面光流 DfM 与飞点掩码
         ├── voxelCloud.ts             # 3D 空间哈希体素点云融合与离群点过滤
-        ├── roomFitter.ts             # 墙面直方图拟合、靠墙对齐、去重与碰撞分离
+        ├── roomFitter.ts             # 点云融合、尺寸校准、靠墙对齐、去重与碰撞分离
+        ├── roomSolver.ts             # 多帧视差联合求解房间长宽高
         ├── videoExtractor.ts         # 视频清晰帧抽帧与照片预处理
         ├── demoRoom.ts               # 示例卧室数据
         ├── exporters.ts              # GLB / PLY / JSON 导出
@@ -134,12 +135,12 @@ npx wrangler deploy
 - **Real-Time Live Mapping**: Captures rear camera frames together with `DeviceOrientation` / `DeviceMotion` sensors so you watch the colored point cloud, fitted walls, and recognized furniture grow live while panning or walking. Includes a built-in **3D-rendered virtual bedroom simulator** for desktop or camera-less testing.
 - **Zero-Config Built-in Cloud VLM**: Powered out of the box by **Cloudflare Workers AI** (`@cf/google/gemma-4-26b-a4b-it` with automatic fallback to `@cf/mistralai/mistral-small-3.1-24b-instruct`)—no API keys required. Optional custom Gemini and OpenAI-compatible endpoints remain available under Advanced Settings.
 - **Clean 3D Voxel-Fused Point Cloud**:
-  - Automatically loads **Depth Anything V2 Small (q8)** in the background with ground-plane pinhole metric calibration, seamlessly falling back to planar-corrected optical-flow DfM when offline or on constrained networks.
+  - Automatically loads **Depth Anything V2 Small (q8)** in the background for depth. Offline or on constrained networks it falls back to planar optical-flow DfM, which only projects the images onto a default-sized room and **cannot measure its size**.
   - Relative depth-discontinuity edge masking removes flying-pixel streaks between foreground furniture and background walls.
   - 4.5 cm spatial hash voxel grid (`VoxelPointCloud`) averages repeated observations and prunes isolated outlier noise.
   - Custom GPU vertex shader dynamically **cuts away camera-facing front walls** so the room interior stays unobstructed from any orbit angle.
 - **Architectural White Model with Spatial Depth & Scale**:
-  - Upper-wall density peak-histogram fitting and Manhattan orientation alignment recover accurate room dimensions.
+  - When a scan ends, all depth frames are solved jointly for the room's width, depth and height (scaled by an assumed ~1.35 m hand-held camera height) with an error range. Unreliable or unmeasured sizes are labelled, and you can enter tape-measured values at any time. Works best in portrait orientation, turning a full circle on the spot.
   - Fuses VLM spatial priors (`distanceM`, `placement`, realistic object dimensions), filters out non-furniture architectural elements (windows, wall art, rugs, curtains), snaps wall-backed furniture flush against walls with inward orientation, and resolves floor AABB collisions.
   - 3-point clay studio lighting, wall thickness & baseboards, grounded soft contact shadows, dynamic camera-facing wall cutaway, outer **Width / Depth / Height** 3D rulers, dashed floor distance lines, and one-tap **Iso / Top-Down / Interior** camera presets.
 - **Flexible Capture & Export**: Also supports scanning from recorded room videos, guided gyro photo capture, and multi-photo reconstruction. Persists scans locally in IndexedDB with semantic search, object renaming, 3D point-to-point distance measurement, and **`.GLB` / `.PLY` / `.JSON`** export.
@@ -149,8 +150,8 @@ npx wrangler deploy
 | Layer | Implementation |
 | --- | --- |
 | **Frontend & 3D Rendering** | React 19 + TypeScript + Vite 7 + Three.js 0.180 (synced dual WebGL viewports, GPU point-cloud cutaway shader, parametric furniture models) |
-| **On-Device Depth & Vision** | `@huggingface/transformers` (Depth Anything V2 Small q8) + planar optical-flow DfM + depth edge mask + floor-plane metric calibration |
-| **3D Fusion & Layout Fitting** | `VoxelPointCloud` (4.5 cm 3D voxel fusion) + wall peak-histogram fitting + wall snapping, collision separation & tabletop snapping |
+| **On-Device Depth & Vision** | `@huggingface/transformers` (Depth Anything V2 Small q8) + planar optical-flow DfM + depth edge mask |
+| **3D Fusion & Layout Fitting** | `VoxelPointCloud` (4.5 cm 3D voxel fusion) + joint multi-frame room solver + wall snapping, collision separation & tabletop snapping |
 | **Cloud Spatial VLM Backend** | Cloudflare Workers (Static Assets + Workers AI binding) and local Express 5 server (`server.js`) |
 
 ### Getting Started

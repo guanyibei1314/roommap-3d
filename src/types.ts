@@ -73,6 +73,10 @@ export interface RoomStructure {
   center: [number, number];
   rotationY: number;
   walls: RoomWall[];
+  /** Where width/depth come from. Missing on scans saved by older versions. */
+  sizeSource?: 'depth' | 'vlm' | 'assumed' | 'user';
+  sizeErrorPct?: number; // expected width/depth error for sizeSource 'depth'
+  heightMeasured?: boolean;
 }
 
 export type ObjectPlacement = 'against_wall' | 'corner' | 'center' | 'on_surface';

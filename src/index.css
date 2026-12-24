@@ -474,6 +474,66 @@ body,
   margin-bottom: 6px;
 }
 
+.room-size {
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.room-size-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.room-size-status.warn > span {
+  color: #fbbf24;
+}
+
+.room-size-status .btn-export {
+  flex-shrink: 0;
+}
+
+.room-size-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.room-size-form label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.room-size-form input {
+  width: 52px;
+  padding: 4px 6px;
+  border: 1px solid var(--border-dark);
+  border-radius: 6px;
+  background: #0f172a;
+  color: white;
+  font-size: 16px;
+}
+
+.room-size-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.room-size-form .btn-export:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.room-size-hint {
+  width: 100%;
+  color: #fda4af;
+}
+
 .summary-text {
   font-size: 12px;
   line-height: 1.5;

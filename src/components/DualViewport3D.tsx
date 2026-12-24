@@ -18,6 +18,7 @@ import {
   liftPointRgb,
   type ExtendedFittedObject,
 } from './furnitureModels';
+import { describeRoomSize } from '../engine/roomSize';
 
 export type ViewLayoutMode = 'split' | 'pointcloud' | 'whitemodel';
 export type PointColorMode = 'height' | 'rgb';
@@ -1081,6 +1082,8 @@ uniform float uCutHeight;`
     }
   };
 
+  const sizeStatus = describeRoomSize(scan.structure, scan.isDemo);
+
   return (
     <div className={`dual-viewport layout-${layoutMode} ${isLive ? 'is-live' : ''}`}>
       {/* LEFT PANEL: Raw 3D Point Cloud */}
@@ -1104,8 +1107,8 @@ uniform float uCutHeight;`
         <div className="pane-badge light">
           <span className="dot dot-blue" />
           {isLive
-            ? `实时白模 · ${scan.structure.width}×${scan.structure.depth}m · ${scan.objects.length} 物体`
-            : `拟合 3D 参数化白模 · ${scan.structure.width}m × ${scan.structure.depth}m · ${scan.objects.length} 物体`}
+            ? `实时白模 · 尺寸待扫描结束后测算 · ${scan.objects.length} 物体`
+            : `拟合 3D 参数化白模 · ${scan.structure.width}m × ${scan.structure.depth}m${sizeStatus?.unmeasured ? '（未测量）' : ''} · ${scan.objects.length} 物体`}
         </div>
         {measureMode && (
           <div className="measure-banner">

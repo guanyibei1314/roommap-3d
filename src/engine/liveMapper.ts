@@ -12,11 +12,16 @@ import type {
   ScanSettings,
 } from '../types';
 import { VoxelPointCloud } from './voxelCloud';
-import { yawDeltaFromFlow } from './panGeometry';
+import { verticalFovDeg, yawDeltaFromFlow } from './panGeometry';
+import {
+  ASSUMED_ROOM,
+  metricDepthFromRoom,
+  remapBetweenRooms,
+  type DisparityFrame,
+} from './roomSolver';
 import { isCloudVlmConfigured, requestVlm } from './vlmRequest';
 import {
   buildPlanarDfmMetricDepth,
-  computeDepthEdgeMask,
   cropBoxFromCanvas,
   detectForegroundClustersFromDepth,
   ensureLiveDepthModel,
@@ -29,16 +34,19 @@ import {
   DEFAULT_DIMS,
   createDefaultRoomStructure,
   deduplicateFittedObjects,
-  fitRoomStructureFromPoints,
+  fuseDepthFrame,
   getMedianDepthInBox,
   isIgnoredArchitecturalFeature,
   isTabletopCategory,
   isValidObjectCategory,
+  measureRoom,
   mergeFittedObjectIncremental,
   normalizeObjectCategoryAndSize,
+  parseVlmRoomHint,
   parseVlmSpatialHints,
-  refineRoomLayout,
+  applyVlmRoomHint,
   unprojectPoint,
+  visibleTopY,
 } from './roomFitter';
 
 const VOXEL_SIZE_M = 0.045;
@@ -48,7 +56,7 @@ const MAX_TRAJECTORY = 240;
 const COVERAGE_BINS = 24; // 15° per bin across 360°
 const VLM_INTERVAL_MS = 3000;
 const AI_DEPTH_INTERVAL_MS = 280;
-const CAMERA_FOV_DEG = 66;
+const AI_FRAME_BINS = 48; // one stored depth frame per 7.5 deg of yaw
 const CAMERA_HEIGHT_M = 1.35;
 const STALE_OVERLAY_YAW_RAD = (22 * Math.PI) / 180;
 
@@ -79,9 +87,14 @@ interface VlmFrameSnapshot {
   cropCanvas: HTMLCanvasElement;
 }
 
+interface StoredAiFrame extends DisparityFrame {
+  rgba: Uint8ClampedArray;
+  frameIdx: number;
+}
+
 /**
  * Real-time incremental 3D room mapper with 3D voxel-grid fusion, flying-pixel edge rejection,
- * background Depth Anything V2 calibration (with planar DfM fallback), peak-histogram wall fitting,
+ * background Depth Anything V2 calibration (with planar DfM fallback), joint room measurement,
  * and throttled Cloud VLM spatial/semantic recognition.
  */
 export class LiveRoomMapper {
@@ -101,6 +114,8 @@ export class LiveRoomMapper {
   private switchedToAiDepth = false;
   private aiDepthInFlight = false;
   private lastAiDepthAt = 0;
+  /** Raw depth output kept for measuring the room when the scan ends, keyed by yaw bin. */
+  private aiFrames = new Map<number, StoredAiFrame>();
 
   // Live scene state
   private trajectory: CameraPose[] = [];
@@ -108,6 +123,7 @@ export class LiveRoomMapper {
   private objects: FittedObject3D[] = [];
   private overlays: LiveVlmOverlayItem[] = [];
   private lastOverlayYaw = 0;
+  /** Default-sized room; the live view is provisional and `finalize()` measures the real one. */
   private structure: RoomStructure = createDefaultRoomStructure();
   private vlmRoomHint: { width?: number; depth?: number } = {};
   private roomType = '室内房间';
@@ -247,6 +263,7 @@ export class LiveRoomMapper {
       this.lastFrameTimestamp = now;
 
       const aspect = srcW / Math.max(1, srcH);
+      const fovDeg = verticalFovDeg(aspect);
       const workW = aspect >= 1 ? 240 : Math.max(135, Math.round(240 * aspect));
       const workH = aspect >= 1 ? Math.max(135, Math.round(240 / aspect)) : 240;
       const flowW = aspect >= 1 ? 160 : 120;
@@ -288,10 +305,10 @@ export class LiveRoomMapper {
         this.yaw = this.gyroYaw;
         this.pitch = this.gyroPitch;
       } else if (this.acceptedFrames > 0) {
-        const fovRad = (CAMERA_FOV_DEG * Math.PI) / 180;
+        const fovRad = (fovDeg * Math.PI) / 180;
         const dx = Math.abs(medianDx) >= 1 ? medianDx : 0;
         const dy = Math.abs(medianDy) >= 1 ? medianDy : 0;
-        const dyaw = yawDeltaFromFlow(dx, flowW, CAMERA_FOV_DEG, aspect);
+        const dyaw = yawDeltaFromFlow(dx, flowW, fovDeg, aspect);
         const dpitch = (dy / flowH) * fovRad * 0.42;
         this.yaw = wrapAngle(this.yaw + dyaw);
         this.pitch = clamp(this.pitch * 0.88 + dpitch, -0.5, 0.4);
@@ -339,7 +356,7 @@ export class LiveRoomMapper {
         position: [this.posX, CAMERA_HEIGHT_M, this.posZ],
         yaw: this.yaw,
         pitch: this.pitch,
-        fovDeg: CAMERA_FOV_DEG,
+        fovDeg,
       };
 
       // Build planar-corrected metric depth aligned to the EXACT updated camera pose
@@ -350,12 +367,7 @@ export class LiveRoomMapper {
         flowW,
         flowH,
         pose,
-        aspect,
-        {
-          halfW: this.structure.width / 2,
-          halfD: this.structure.depth / 2,
-          height: this.structure.height,
-        }
+        aspect
       );
 
       if (!this.switchedToAiDepth || !this.lastDepthMap) {
@@ -382,9 +394,9 @@ export class LiveRoomMapper {
       this.markYawCoverage(this.yaw);
       this.appendTrajectoryPose(pose);
 
-      // Continuous scale-matched fusion: NEVER wipe voxels mid-scan or leave angular holes!
+      // Both depth sources assume the same default room here, so they can share one voxel grid.
       // When Depth Anything V2 is ready, run dense AI keyframes (stride=1) AND keep filling
-      // intermediate frames with planar DfM matched to the live fitted room structure.
+      // intermediate frames with planar DfM.
       const aiReady = this.settings.mode === 'ai_hybrid' && isLiveDepthModelReady();
       if (aiReady) {
         this.depthEngine = 'ai_depth';
@@ -399,11 +411,6 @@ export class LiveRoomMapper {
       }
 
       this.maybeCaptureKeyframe(frameIdx, this.yaw);
-
-      // Incrementally adapt Manhattan room walls via upper-wall peak-histogram fitting
-      if (this.acceptedFrames <= 10 || this.acceptedFrames % 2 === 0) {
-        this.refitLiveStructure();
-      }
 
       // 5. Fallback heuristic objects when Cloud VLM is disabled/offline or hasn't answered yet
       const canCallVlm = this.canCallCloudVlm();
@@ -456,6 +463,18 @@ export class LiveRoomMapper {
         rgbCtx.drawImage(snapCanvas, 0, 0, res.width, res.height);
         const rgba = rgbCtx.getImageData(0, 0, res.width, res.height).data;
 
+        const turn = Math.PI * 2;
+        const bin = Math.floor((((poseCopy.yaw % turn) + turn) % turn / turn) * AI_FRAME_BINS);
+        this.aiFrames.set(bin, {
+          pose: poseCopy,
+          aspect,
+          disparity: res.disparity,
+          width: res.width,
+          height: res.height,
+          rgba,
+          frameIdx,
+        });
+
         this.switchedToAiDepth = true;
         this.depthEngine = 'ai_depth';
         this.lastDepthMap = res.depthMap;
@@ -474,7 +493,6 @@ export class LiveRoomMapper {
           2.2,
           1
         );
-        this.refitLiveStructure();
         this.emitUpdate();
       } finally {
         if (gen === this.generation) {
@@ -482,24 +500,6 @@ export class LiveRoomMapper {
         }
       }
     })();
-  }
-
-  private refitLiveStructure(): void {
-    const rawView = this.voxelCloud.getRawPositionsView();
-    if (rawView.count < 80) return;
-    const fit = fitRoomStructureFromPoints(rawView.positions, rawView.count, {
-      estimateRotation: false,
-      symmetricOrigin: true,
-      prevStructure: this.structure,
-      vlmRoomHint: this.vlmRoomHint,
-    });
-    this.structure = fit.structure;
-    if (this.objects.length > 0) {
-      this.objects = refineRoomLayout(this.objects, this.structure);
-    }
-    if (this.vlmCalls === 0) {
-      this.summary = `实时建图中 · 估算空间约 ${this.structure.width}m × ${this.structure.depth}m × ${this.structure.height}m`;
-    }
   }
 
   /**
@@ -510,7 +510,7 @@ export class LiveRoomMapper {
     const pointCloud = this.voxelCloud.toPointCloudData(1);
     this.lastExportedCount = pointCloud.count;
 
-    const depthLabel = this.depthEngine === 'ai_depth' ? 'AI深度(地平面标定)' : '平面光流DfM';
+    const depthLabel = this.depthEngine === 'ai_depth' ? 'AI深度' : '平面光流DfM';
     const modeTag = this.canCallCloudVlm()
       ? this.settings.vlm.provider === 'builtin'
         ? `实时 ${depthLabel} + 3D体素 + 内置云端视觉模型`
@@ -548,7 +548,7 @@ export class LiveRoomMapper {
   }
 
   /**
-   * Runs a final full-room alignment pass (peak-histogram walls, Manhattan orientation,
+   * Measures the room from all stored depth frames and rebuilds the scan for it (
    * outlier-denoised voxel cloud, wall-snapped & collision-free furniture layout)
    * and returns a clean `RoomScanResult` ready to save to IndexedDB.
    */
@@ -557,26 +557,39 @@ export class LiveRoomMapper {
     this.vlmInFlight = false;
     this.aiDepthInFlight = false;
 
-    const rawView = this.voxelCloud.getRawPositionsView();
-    const { structure, rawFloorY, alignRot, centerX, centerZ } = fitRoomStructureFromPoints(
-      rawView.positions,
-      rawView.count,
-      {
-        estimateRotation: true,
-        symmetricOrigin: false,
-        vlmRoomHint: this.vlmRoomHint,
-      }
-    );
+    const aiFrames = [...this.aiFrames.values()].sort((a, b) => a.frameIdx - b.frameIdx);
+    const measured = measureRoom(aiFrames, this.settings.scanMotion);
+    const { box } = measured?.solution ?? ASSUMED_ROOM;
+    const structure = measured?.structure ?? createDefaultRoomStructure();
+    const topY = visibleTopY(Math.min(box.height, structure.height));
 
+    // The live cloud was built for the default room; rebuild it for the measured one
+    let cloud = this.voxelCloud;
+    if (measured) {
+      cloud = new VoxelPointCloud(VOXEL_SIZE_M, MAX_VOXELS);
+      for (const frame of aiFrames) {
+        const metric = metricDepthFromRoom(frame, measured.solution);
+        if (!metric) continue;
+        fuseDepthFrame(
+          cloud,
+          { ...frame, depthMap: metric.depth, pose: metric.pose },
+          { stride: 1, weight: 1, topY }
+        );
+      }
+    }
+
+    const alignRot = box.rotation;
+    const centerX = (box.minX + box.maxX) / 2;
+    const centerZ = (box.minZ + box.maxZ) / 2;
     const cosA = Math.cos(alignRot);
     const sinA = Math.sin(alignRot);
     const halfW = structure.width / 2;
     const halfD = structure.depth / 2;
 
-    const pointCloud = this.voxelCloud.exportTransformed(cosA, sinA, centerX, centerZ, rawFloorY, 1, {
+    const pointCloud = cloud.exportTransformed(cosA, sinA, centerX, centerZ, 0, 1, {
       maxHalfW: halfW + 0.25,
       maxHalfD: halfD + 0.25,
-      maxY: 2.65,
+      maxY: topY,
     });
 
     const finalTrajectory: CameraPose[] = this.trajectory.map((p) => {
@@ -587,7 +600,7 @@ export class LiveRoomMapper {
         ...p,
         position: [
           clamp(rx, -halfW + 0.35, halfW - 0.35),
-          clamp(py - rawFloorY, 0.95, 1.75),
+          clamp(py, 0.95, 1.75),
           clamp(rz, -halfD + 0.35, halfD - 0.35),
         ],
         yaw: p.yaw - alignRot,
@@ -600,7 +613,8 @@ export class LiveRoomMapper {
       : this.objects;
 
     const transformedObjects: FittedObject3D[] = sourceObjects.map((o) => {
-      const [ox, oy, oz] = o.position;
+      const oy = o.position[1];
+      const [ox, oz] = remapBetweenRooms(o.position[0], o.position[2], ASSUMED_ROOM.box, box);
       const rx = ox * cosA - oz * sinA - centerX;
       const rz = ox * sinA + oz * cosA - centerZ;
       return {
@@ -630,9 +644,9 @@ export class LiveRoomMapper {
     const finalSummary =
       this.vlmCalls > 0 && this.summary && !this.summary.startsWith('正在实时扫描')
         ? this.summary
-        : `估算空间约 ${structure.width}m × ${structure.depth}m × ${structure.height}m，实时采集 ${this.acceptedFrames} 帧、融合 ${pointCloud.count.toLocaleString()} 个体素点云，识别出 ${finalObjects.length} 个室内物体。`;
+        : `实时采集 ${this.acceptedFrames} 帧、融合 ${pointCloud.count.toLocaleString()} 个体素点云，识别出 ${finalObjects.length} 个室内物体。`;
 
-    const depthLabel = this.depthEngine === 'ai_depth' ? 'AI深度' : '平面光流DfM';
+    const depthLabel = measured ? 'AI深度' : this.depthEngine === 'ai_depth' ? 'AI深度(未能测出尺寸)' : '平面光流DfM';
     const modeTag =
       this.vlmCalls > 0
         ? this.settings.vlm.provider === 'builtin'
@@ -640,7 +654,7 @@ export class LiveRoomMapper {
           : `实时 ${depthLabel} + 3D体素 + 云端 VLM`
         : `实时纯本地 ${depthLabel} + 3D体素建图`;
 
-    return {
+    const result: RoomScanResult = {
       id: `scan-${Date.now()}`,
       title: finalTitle,
       createdAt: Date.now(),
@@ -657,6 +671,7 @@ export class LiveRoomMapper {
       objects: finalObjects,
       keyframes: this.keyframes,
     };
+    return applyVlmRoomHint(result, this.vlmRoomHint);
   }
 
   /**
@@ -678,6 +693,7 @@ export class LiveRoomMapper {
     this.objects = [];
     this.overlays = [];
     this.lastOverlayYaw = 0;
+    this.aiFrames.clear();
     this.structure = createDefaultRoomStructure();
     this.vlmRoomHint = {};
     this.roomType = '室内房间';
@@ -797,10 +813,6 @@ export class LiveRoomMapper {
     this.trajectory.push(pose);
   }
 
-  /**
-   * Unprojects non-edge depth pixels into the 3D voxel hash grid, skipping top ceiling glare (`v < 0.08`)
-   * and clamping point heights strictly to `[-0.02, 2.65]` so walls and floors stay crisp and clean.
-   */
   private fuseDepthIntoVoxels(
     depthMap: Float32Array,
     rgba: Uint8ClampedArray,
@@ -812,33 +824,11 @@ export class LiveRoomMapper {
     sampleWeight: number,
     stride = 2
   ): void {
-    const edgeMask = computeDepthEdgeMask(depthMap, dw, dh, 0.14);
-    const clampedFrame = Math.min(65535, frameIdx);
-    const yStart = Math.max(2, Math.floor(dh * 0.08));
-
-    for (let y = yStart; y < dh - 2; y += stride) {
-      for (let x = 2; x < dw - 2; x += stride) {
-        const idx = y * dw + x;
-        if (edgeMask[idx] === 1) continue;
-        const d = depthMap[idx];
-        if (d < 0.65 || d > 4.8) continue;
-
-        const [wx, wy, wz] = unprojectPoint((x + 0.5) / dw, (y + 0.5) / dh, d, pose, aspect);
-        if (wy < -0.02 || wy > 2.65) continue;
-
-        const c4 = idx * 4;
-        this.voxelCloud.addPoint(
-          wx,
-          clamp(wy, 0, 2.65),
-          wz,
-          rgba[c4] / 255,
-          rgba[c4 + 1] / 255,
-          rgba[c4 + 2] / 255,
-          clampedFrame,
-          sampleWeight
-        );
-      }
-    }
+    fuseDepthFrame(
+      this.voxelCloud,
+      { depthMap, rgba, width: dw, height: dh, pose, aspect, frameIdx },
+      { stride, weight: sampleWeight, topY: visibleTopY(this.structure.height) }
+    );
   }
 
   private maybeCaptureKeyframe(frameIdx: number, yawRad: number): void {
@@ -976,20 +966,12 @@ export class LiveRoomMapper {
         this.summary = data.summary.trim();
       }
 
-      const rw = Number(data?.estRoomWidthM);
-      const rd = Number(data?.estRoomDepthM);
-      if (Number.isFinite(rw) && rw >= 2.0 && rw <= 9.0) {
-        this.vlmRoomHint.width = this.vlmRoomHint.width
-          ? this.vlmRoomHint.width * 0.6 + rw * 0.4
-          : rw;
-      }
-      if (Number.isFinite(rd) && rd >= 2.0 && rd <= 9.0) {
-        this.vlmRoomHint.depth = this.vlmRoomHint.depth
-          ? this.vlmRoomHint.depth * 0.6 + rd * 0.4
-          : rd;
-      }
-      if (this.vlmRoomHint.width || this.vlmRoomHint.depth) {
-        this.refitLiveStructure();
+      const hint = parseVlmRoomHint(data);
+      for (const side of ['width', 'depth'] as const) {
+        const guess = hint[side];
+        if (guess === undefined) continue;
+        const prev = this.vlmRoomHint[side];
+        this.vlmRoomHint[side] = prev === undefined ? guess : prev * 0.6 + guess * 0.4;
       }
 
       const rawItems = Array.isArray(data?.objects) ? data.objects : [];

@@ -545,7 +545,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
               <div className="live-camera-hint">
                 {cameraState === 'sim'
                   ? '模拟演示流运行中 · 正在实时生成 3D 点云与白模'
-                  : '缓慢平移或环转手机，边走边建图'}
+                  : '竖屏握持手机，站在原地缓慢转一整圈'}
               </div>
             </div>
           )}
@@ -613,7 +613,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
 
           {stats.frameCount === 0 && (
             <div className="live-empty-banner">
-              缓慢移动或环转镜头，3D 点云与家具白模将在此实时生长
+              竖屏原地缓慢转一整圈，3D 点云与家具白模将在此实时生长
             </div>
           )}
         </section>

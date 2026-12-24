@@ -391,7 +391,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
                 <div className="tips-box">
                   <strong>荣耀 200 Pro 最佳扫房技巧：</strong>
                   <ul>
-                    <li>站在房间中央缓慢转一圈（约 15 秒），镜头稍微带到地板与家具交界处；</li>
+                    <li>竖屏站在房间中央缓慢转一整圈（约 15 秒），画面里同时带到地板和天花板，尺寸才测得准；</li>
                     <li>不要开超广角畸变，用默认的 1× 主摄画质最稳；</li>
                     <li>打开房间灯光，避免对着纯白空墙快速甩动镜头。</li>
                   </ul>
@@ -404,7 +404,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
                 {!cameraActive ? (
                   <div className="camera-init">
                     <Compass size={32} />
-                    <p>打开后置摄像头 + 手机陀螺仪，按顺时针方向每转动约 30° 点击一次快门（共拍 8~12 张），自动记录真实空间角度。</p>
+                    <p>打开后置摄像头 + 手机陀螺仪，竖屏按顺时针方向每转动约 30° 点击一次快门（共拍 8~12 张），自动记录真实空间角度。</p>
                     <button className="btn-primary" onClick={startCamera}>
                       <Camera size={16} /> 启动后置摄像头
                     </button>
@@ -444,7 +444,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
                 <label className="dropzone">
                   <Images size={28} />
                   <strong>从相册批量选择 4~16 张房间照片</strong>
-                  <span>请按顺时针环拍顺序拍摄房间四周，相邻照片保留 30% 以上重叠画面</span>
+                  <span>请竖屏按顺时针环拍顺序拍摄房间四周，相邻照片保留 30% 以上重叠画面</span>
                   <input
                     type="file"
                     accept="image/*"

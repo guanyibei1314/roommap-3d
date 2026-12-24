@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { verticalFovDeg } from '../engine/panGeometry';
 
 function createHardwoodTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
@@ -124,7 +125,7 @@ export class SimRoomRenderer {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xdce7f5);
 
-    this.camera = new THREE.PerspectiveCamera(66, w / h, 0.08, 25);
+    this.camera = new THREE.PerspectiveCamera(verticalFovDeg(w / h), w / h, 0.08, 25);
     this.camera.rotation.order = 'YXZ';
 
     this.renderer = new THREE.WebGLRenderer({
