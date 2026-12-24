@@ -1,0 +1,254 @@
+import React, { useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Cloud,
+  Globe,
+  KeyRound,
+  ShieldCheck,
+  Sliders,
+  X,
+} from 'lucide-react';
+import type { ScanSettings } from '../types';
+
+interface VlmSettingsModalProps {
+  open: boolean;
+  onClose: () => void;
+  settings: ScanSettings;
+  onChange: (next: ScanSettings) => void;
+}
+
+export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
+  open,
+  onClose,
+  settings,
+  onChange,
+}) => {
+  const isCustomProvider = settings.vlm.provider !== 'builtin';
+  const [advancedOpen, setAdvancedOpen] = useState(isCustomProvider);
+
+  if (!open) return null;
+
+  const updateVlm = (patch: Partial<ScanSettings['vlm']>) => {
+    onChange({
+      ...settings,
+      vlm: { ...settings.vlm, ...patch },
+    });
+  };
+
+  const selectBuiltin = () => {
+    updateVlm({
+      enabled: true,
+      provider: 'builtin',
+      apiKey: '',
+      baseUrl: '',
+      model: '',
+    });
+  };
+
+  const selectCustom = (provider: 'gemini' | 'openai') => {
+    setAdvancedOpen(true);
+    if (provider === 'gemini') {
+      updateVlm({
+        enabled: true,
+        provider: 'gemini',
+        model: settings.vlm.provider === 'gemini' && settings.vlm.model ? settings.vlm.model : 'gemini-2.5-flash',
+        baseUrl: '',
+      });
+    } else {
+      updateVlm({
+        enabled: true,
+        provider: 'openai',
+        model: settings.vlm.provider === 'openai' && settings.vlm.model ? settings.vlm.model : 'gpt-4o-mini',
+        baseUrl:
+          settings.vlm.provider === 'openai' && settings.vlm.baseUrl
+            ? settings.vlm.baseUrl
+            : 'https://api.openai.com/v1',
+      });
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card settings-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <h2>识别与扫描设置</h2>
+            <p className="modal-sub">内置云端视觉识别已默认就绪，开箱即用无需配置</p>
+          </div>
+          <button className="icon-btn" onClick={onClose} aria-label="关闭">
+            <X size={18} />
+          </button>
+        </div>
+
+        {/* CLOUD VISION RECOGNITION */}
+        <div className="settings-section">
+          <div className="sec-title-row">
+            <div className="sec-title">
+              <Cloud size={15} /> 云端视觉物体识别
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={settings.vlm.enabled}
+                onChange={(e) => updateVlm({ enabled: e.target.checked })}
+              />
+              <span>{settings.vlm.enabled ? '已开启' : '已关闭'}</span>
+            </label>
+          </div>
+
+          {settings.vlm.enabled && (
+            <div className="vlm-fields">
+              {/* Built-in default option card */}
+              <div
+                className={`vlm-mode-card ${settings.vlm.provider === 'builtin' ? 'active' : ''}`}
+                onClick={selectBuiltin}
+              >
+                <div className="vlm-mode-top">
+                  <div className="vlm-mode-title">
+                    <span className={`radio-dot ${settings.vlm.provider === 'builtin' ? 'checked' : ''}`} />
+                    <strong>内置云端视觉模型（已默认接入，免配置）</strong>
+                  </div>
+                  <span className="ready-badge">
+                    <ShieldCheck size={12} /> 已就绪 · 免费内置
+                  </span>
+                </div>
+                <p className="hint">
+                  实时扫房与视频建图会自动识别床、书桌、显示器、衣柜、椅子等家具并标注精准中文名称，无需填写任何 API Key。
+                </p>
+              </div>
+
+              {/* Optional custom provider collapsible */}
+              <div className={`vlm-advanced-box ${isCustomProvider ? 'active' : ''}`}>
+                <button
+                  type="button"
+                  className="vlm-advanced-toggle"
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                >
+                  <span className="vlm-adv-label">
+                    <KeyRound size={14} /> 自定义接口（高级）
+                    {isCustomProvider && <span className="adv-active-tag">当前生效</span>}
+                  </span>
+                  {advancedOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                </button>
+
+                {advancedOpen && (
+                  <div className="vlm-advanced-body">
+                    <p className="hint">
+                      如需改用自己的 Gemini 或 OpenAI 兼容视觉模型接口，可在此切换并填写密钥（仅保存在当前浏览器本地）。
+                    </p>
+                    <div className="seg-control">
+                      <button
+                        type="button"
+                        className={settings.vlm.provider === 'gemini' ? 'active' : ''}
+                        onClick={() => selectCustom('gemini')}
+                      >
+                        Gemini Vision
+                      </button>
+                      <button
+                        type="button"
+                        className={settings.vlm.provider === 'openai' ? 'active' : ''}
+                        onClick={() => selectCustom('openai')}
+                      >
+                        OpenAI 兼容接口
+                      </button>
+                    </div>
+
+                    {isCustomProvider && (
+                      <>
+                        <div className="field-row">
+                          <label>API Key</label>
+                          <input
+                            type="password"
+                            value={settings.vlm.apiKey}
+                            onChange={(e) => updateVlm({ apiKey: e.target.value })}
+                            placeholder="输入自定义 API Key（仅存本地）"
+                          />
+                        </div>
+
+                        {settings.vlm.provider === 'openai' && (
+                          <div className="field-row">
+                            <label>Base URL</label>
+                            <input
+                              type="text"
+                              value={settings.vlm.baseUrl}
+                              onChange={(e) => updateVlm({ baseUrl: e.target.value })}
+                              placeholder="https://api.openai.com/v1"
+                            />
+                          </div>
+                        )}
+
+                        <div className="field-row">
+                          <label>模型名称</label>
+                          <input
+                            type="text"
+                            value={settings.vlm.model}
+                            onChange={(e) => updateVlm({ model: e.target.value })}
+                            placeholder={
+                              settings.vlm.provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini'
+                            }
+                          />
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* KEYFRAME SAMPLING */}
+        <div className="settings-section">
+          <div className="sec-title">
+            <Sliders size={15} /> 视频关键帧采样：{settings.keyframeCount} 帧
+          </div>
+          <input
+            type="range"
+            min={6}
+            max={20}
+            value={settings.keyframeCount}
+            onChange={(e) => onChange({ ...settings, keyframeCount: Number(e.target.value) })}
+          />
+          <p className="hint">手机上传视频建图时建议 10~14 帧，兼顾点云密度与重建速度。</p>
+        </div>
+
+        {/* ON-DEVICE MODEL MIRROR */}
+        <div className="settings-section">
+          <div className="sec-title">
+            <Globe size={15} /> 端侧深度模型下载线路
+          </div>
+          <div className="seg-control">
+            <button
+              type="button"
+              className={settings.mirror === 'auto' ? 'active' : ''}
+              onClick={() => onChange({ ...settings, mirror: 'auto' })}
+            >
+              自动测速
+            </button>
+            <button
+              type="button"
+              className={settings.mirror === 'hf-mirror' ? 'active' : ''}
+              onClick={() => onChange({ ...settings, mirror: 'hf-mirror' })}
+            >
+              国内加速
+            </button>
+            <button
+              type="button"
+              className={settings.mirror === 'huggingface' ? 'active' : ''}
+              onClick={() => onChange({ ...settings, mirror: 'huggingface' })}
+            >
+              官方线路
+            </button>
+          </div>
+        </div>
+
+        <div className="modal-footer">
+          <button className="btn-primary" onClick={onClose}>
+            保存设置
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,175 @@
+import type { RawKeyframe } from '../types';
+
+/**
+ * Estimates image sharpness via Laplacian variance on a downsampled grayscale buffer.
+ * Used to skip motion-blurred video frames when extracting keyframes from mobile video.
+ */
+function computeSharpness(ctx: CanvasRenderingContext2D, w: number, h: number): number {
+  const data = ctx.getImageData(0, 0, w, h).data;
+  const step = 2;
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+
+  const luma = (x: number, y: number) => {
+    const idx = (y * w + x) * 4;
+    return 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+  };
+
+  for (let y = step; y < h - step; y += step) {
+    for (let x = step; x < w - step; x += step) {
+      const lap =
+        4 * luma(x, y) -
+        luma(x - step, y) -
+        luma(x + step, y) -
+        luma(x, y - step) -
+        luma(x, y + step);
+      sum += lap;
+      sumSq += lap * lap;
+      count++;
+    }
+  }
+  if (count === 0) return 0;
+  const mean = sum / count;
+  return sumSq / count - mean * mean;
+}
+
+/**
+ * Extracts crisp, evenly-spaced keyframes from a smartphone room walk-around video.
+ */
+export async function extractKeyframesFromVideo(
+  file: File,
+  targetCount: number,
+  onProgress?: (percent: number, msg: string) => void
+): Promise<RawKeyframe[]> {
+  const url = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.src = url;
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+
+  await new Promise<void>((resolve, reject) => {
+    video.onloadedmetadata = () => resolve();
+    video.onerror = () => reject(new Error('无法解码该视频格式，请尝试手机原相机录制的 MP4/MOV 视频'));
+  });
+
+  const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 10;
+  const maxDim = 512;
+  const scale = Math.min(1, maxDim / Math.max(video.videoWidth || 640, video.videoHeight || 480));
+  const width = Math.max(160, Math.round((video.videoWidth || 640) * scale));
+  const height = Math.max(120, Math.round((video.videoHeight || 480) * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    URL.revokeObjectURL(url);
+    throw new Error('浏览器 Canvas 初始化失败');
+  }
+
+  // Sample slightly more candidate timestamps and pick the sharpest in each window
+  const safeCount = Math.max(6, Math.min(24, targetCount));
+  const keyframes: RawKeyframe[] = [];
+
+  const seekTo = (timeSec: number) =>
+    new Promise<void>((resolve) => {
+      const clamped = Math.max(0.05, Math.min(duration - 0.05, timeSec));
+      const handler = () => {
+        video.removeEventListener('seeked', handler);
+        resolve();
+      };
+      video.addEventListener('seeked', handler);
+      video.currentTime = clamped;
+    });
+
+  for (let i = 0; i < safeCount; i++) {
+    const windowStart = (i / safeCount) * duration;
+    const windowEnd = ((i + 1) / safeCount) * duration;
+    const candidates = [
+      windowStart + (windowEnd - windowStart) * 0.3,
+      windowStart + (windowEnd - windowStart) * 0.65,
+    ];
+
+    let bestUrl = '';
+    let bestSharpness = -1;
+    let bestTime = candidates[0];
+
+    for (const t of candidates) {
+      await seekTo(t);
+      ctx.drawImage(video, 0, 0, width, height);
+      const sharp = computeSharpness(ctx, width, height);
+      if (sharp > bestSharpness) {
+        bestSharpness = sharp;
+        bestUrl = canvas.toDataURL('image/jpeg', 0.86);
+        bestTime = t;
+      }
+    }
+
+    keyframes.push({
+      index: i,
+      timestamp: bestTime,
+      width,
+      height,
+      dataUrl: bestUrl,
+    });
+
+    onProgress?.(
+      Math.round(((i + 1) / safeCount) * 100),
+      `正在从视频提取清晰关键帧 (${i + 1}/${safeCount})...`
+    );
+  }
+
+  URL.revokeObjectURL(url);
+  return keyframes;
+}
+
+/**
+ * Converts a batch of smartphone room photos into normalized keyframes.
+ */
+export async function extractKeyframesFromPhotos(
+  files: File[],
+  onProgress?: (percent: number, msg: string) => void
+): Promise<RawKeyframe[]> {
+  const sorted = [...files].sort((a, b) => a.lastModified - b.lastModified).slice(0, 24);
+  const keyframes: RawKeyframe[] = [];
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas 初始化失败');
+
+  for (let i = 0; i < sorted.length; i++) {
+    const file = sorted[i];
+    const url = URL.createObjectURL(file);
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`无法读取照片 ${file.name}`));
+      el.src = url;
+    });
+    URL.revokeObjectURL(url);
+
+    const maxDim = 512;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const width = Math.max(160, Math.round(img.width * scale));
+    const height = Math.max(120, Math.round(img.height * scale));
+    canvas.width = width;
+    canvas.height = height;
+    ctx.drawImage(img, 0, 0, width, height);
+
+    keyframes.push({
+      index: i,
+      timestamp: i * 1.0,
+      width,
+      height,
+      dataUrl: canvas.toDataURL('image/jpeg', 0.86),
+    });
+
+    onProgress?.(
+      Math.round(((i + 1) / sorted.length) * 100),
+      `正在预处理照片 (${i + 1}/${sorted.length})...`
+    );
+  }
+
+  return keyframes;
+}

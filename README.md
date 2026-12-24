@@ -1,0 +1,188 @@
+# RoomMap 3D
+
+<p align="center">
+  <strong>手机单目实时 3D 房间扫描与语义建图工具 · 无需激光雷达（LiDAR）</strong><br/>
+  <strong>Real-time Monocular 3D Room Scanning, Voxel RGB Point Cloud Fusion &amp; Architectural White-Model Reconstruction — Phone Only, No LiDAR Required</strong>
+</p>
+
+<p align="center">
+  <a href="#中文说明">中文说明</a> ·
+  <a href="#english">English</a> ·
+  <a href="https://roommap-3d.wuzelong938.workers.dev">Live Demo</a>
+</p>
+
+---
+
+<p align="center">
+  <img src="./docs/preview-dual.png" alt="RoomMap 3D Dual Viewport" width="92%" />
+</p>
+
+<p align="center">
+  <img src="./docs/preview-live-scan.png" alt="Real-Time Mapping Result" width="66%" />
+  <img src="./docs/preview-mobile-live.png" alt="Mobile Live Scanning" width="24%" />
+</p>
+
+---
+
+## 中文说明
+
+### 项目简介
+
+**RoomMap 3D** 是一款面向普通手机浏览器（如荣耀 200 Pro 等无 LiDAR 的 Android / iOS 手机）的**免安装 Web 端实时 3D 房间建图应用**。灵感来自单目视觉 + 云端 VLM + DfM（Depth from Motion）的室内语义重建方案，实现了边移动手机边生成**真实色彩 3D 体素点云**与**建筑级参数化白模**的双视图对照体验。
+
+### 核心特性
+
+- **实时边走边建图（Live Mapping）**：直接调用手机后置摄像头与陀螺仪/加速度计，移动镜头即可实时看到真彩点云、拟合墙体与识别出的家具白模同步生长；无摄像头设备也可一键切换内置 **3D 虚拟卧室模拟流** 体验完整链路。
+- **内置免配置云端视觉大模型**：后端基于 **Cloudflare Workers AI**（默认 `@cf/google/gemma-4-26b-a4b-it`，自动回退 `@cf/mistralai/mistral-small-3.1-24b-instruct`），开箱即用无需填写 API Key；同时保留可选的自定义 Gemini / OpenAI 兼容接口配置。
+- **清晰的 3D 体素融合点云**：
+  - 端侧后台自动加载 **Depth Anything V2 Small (q8)** 并结合地平面针孔几何标定真实米级尺度，离线/弱网环境自动无缝回退至平面几何光流 DfM。
+  - 深度梯度边缘掩码自动过滤前景与背景间的飞点拉丝。
+  - 4.5cm 空间哈希体素网格（`VoxelPointCloud`）实时去重均值融合，并剔除孤立悬浮噪点。
+  - GPU 着色器支持**随视角动态切开前墙**，旋转任意角度都不会遮挡室内视野。
+- **建筑级参数化白模与空间距离感**：
+  - 墙体峰值直方图与曼哈顿主方向对齐，自动恢复房间长宽高。
+  - 融合云端 VLM 输出的估算距离（`distanceM`）、摆放关系（靠墙 / 墙角 / 桌面 / 中央）与真实尺寸，自动屏蔽窗户/挂画/地毯等非家具误建，并将家具按旋转后真实尺寸贴墙对齐、防碰撞穿模。
+  - 三点建筑泥塑布光、墙厚与踢脚线、柔和落地接触阴影、随视角动态切墙、外圈 **宽 / 深 / 高** 3D 尺规、地面虚线距离尺，以及 **透视 / 俯视 / 内景** 一键视角切换。
+- **多模式输入与多格式导出**：除实时建图外，还支持上传扫房视频、现场引导拍照与多图拼建；扫描结果本地持久化存储在 IndexedDB，支持搜索定位、重命名、空间两点测距，以及导出 **`.GLB` / `.PLY` / `.JSON`**。
+
+### 技术架构
+
+| 模块 | 实现说明 |
+| --- | --- |
+| **前端界面与 3D 渲染** | React 19 + TypeScript + Vite 7 + Three.js 0.180（双同步 WebGL 视口、GPU 点云切墙着色器、参数化家具建模） |
+| **端侧视觉与深度** | `@huggingface/transformers`（Depth Anything V2 Small q8）+ 平面光流 DfM + 深度边缘掩码 + 地平面逆深度标定 |
+| **空间重建与布局拟合** | `VoxelPointCloud`（4.5cm 3D 体素融合）+ 墙面密度峰值直方图 + 家具贴墙对齐 / 碰撞分离 / 桌面吸附 |
+| **云端空间 VLM 后端** | Cloudflare Workers（Static Assets + Workers AI 绑定）及本地 Express 5 服务（`server.js`） |
+
+### 目录结构
+
+```text
+.
+├── index.html                        # 应用入口与 ESM Import Map
+├── vite.config.ts                    # 分包构建配置
+├── wrangler.jsonc                    # Cloudflare Workers + AI + Assets 部署配置
+├── worker/index.js                   # Cloudflare Worker（Workers AI 空间 VLM + 静态资源服务）
+├── server.js                         # 本地开发 / Node.js Express 服务端
+├── scripts/blind-test.mjs            # Playwright 桌面 + 移动端多场景盲测脚本
+└── src/
+    ├── App.tsx                       # 主工作台（双视图、回放、测距、导出、本地记录）
+    ├── types.ts                      # 3D 扫描与实时建图类型定义
+    ├── components/
+    │   ├── DualViewport3D.tsx        # 双同步 3D 视口（切墙点云 + 建筑白模 + 视角预设）
+    │   ├── furnitureModels.ts        # 参数化建筑白模家具、接触阴影、尺规与细针标签
+    │   ├── LiveScanView.tsx          # 全屏实时建图工作台（相机 + 2D 框 + 实时 3D）
+    │   ├── simRoomRenderer.ts        # 真实 3D 渲染卧室模拟摄像头（无摄像头演示/测试用）
+    │   ├── ScanModal.tsx             # 视频上传 / 拍照引导 / 多图拼建弹窗
+    │   └── VlmSettingsModal.tsx      # 内置免配置 VLM 与高级自定义接口设置
+    └── engine/
+        ├── liveMapper.ts             # LiveRoomMapper 实时增量建图引擎
+        ├── visionAI.ts               # Depth Anything V2 地平面标定、平面光流 DfM 与飞点掩码
+        ├── voxelCloud.ts             # 3D 空间哈希体素点云融合与离群点过滤
+        ├── roomFitter.ts             # 墙面直方图拟合、靠墙对齐、去重与碰撞分离
+        ├── videoExtractor.ts         # 视频清晰帧抽帧与照片预处理
+        ├── demoRoom.ts               # 示例卧室数据
+        ├── exporters.ts              # GLB / PLY / JSON 导出
+        └── storage.ts                # IndexedDB 本地存储
+```
+
+### 快速开始
+
+#### 1. 本地运行
+
+```bash
+# 安装依赖（支持 bun 或 npm）
+bun install
+# 或 npm install
+
+# 开发模式（前端 Vite）
+bun run dev
+
+# 类型检查与生产构建
+bun run typecheck
+bun run build
+
+# 启动本地 Node 服务（默认 http://localhost:8080）
+bun run start
+```
+
+> 本地 Node 服务可通过环境变量 `GEMINI_API_KEY` 或 `OPENAI_API_KEY`（或在页面「设置 → 自定义接口」中填写）启用云端 VLM；部署到 Cloudflare Workers 后则自动使用内置 Workers AI，无需任何密钥。
+
+#### 2. 部署到 Cloudflare Workers
+
+项目已提供 [wrangler.jsonc](./wrangler.jsonc)，内置 `ASSETS` 与 `AI` 绑定：
+
+```bash
+bun run build
+npx wrangler deploy
+```
+
+> 提示：在手机浏览器中调用摄像头与陀螺仪需要 **HTTPS** 环境。若在特定网络下 `*.workers.dev` 访问受限，可在 Cloudflare 控制台为 Worker 绑定自定义域名。
+
+---
+
+## English
+
+### Overview
+
+**RoomMap 3D** is an install-free mobile web application for **real-time monocular 3D room scanning and semantic mapping** on standard smartphones without LiDAR (e.g., Honor 200 Pro and other Android/iOS phones). Inspired by monocular Depth-from-Motion (DfM) + cloud VLM room reconstruction pipelines, it streams a live dual 3D view—a **true-color voxel-fused RGB point cloud** alongside a **clean architectural white-model room**—directly as you move your phone.
+
+### Key Features
+
+- **Real-Time Live Mapping**: Captures rear camera frames together with `DeviceOrientation` / `DeviceMotion` sensors so you watch the colored point cloud, fitted walls, and recognized furniture grow live while panning or walking. Includes a built-in **3D-rendered virtual bedroom simulator** for desktop or camera-less testing.
+- **Zero-Config Built-in Cloud VLM**: Powered out of the box by **Cloudflare Workers AI** (`@cf/google/gemma-4-26b-a4b-it` with automatic fallback to `@cf/mistralai/mistral-small-3.1-24b-instruct`)—no API keys required. Optional custom Gemini and OpenAI-compatible endpoints remain available under Advanced Settings.
+- **Clean 3D Voxel-Fused Point Cloud**:
+  - Automatically loads **Depth Anything V2 Small (q8)** in the background with ground-plane pinhole metric calibration, seamlessly falling back to planar-corrected optical-flow DfM when offline or on constrained networks.
+  - Relative depth-discontinuity edge masking removes flying-pixel streaks between foreground furniture and background walls.
+  - 4.5 cm spatial hash voxel grid (`VoxelPointCloud`) averages repeated observations and prunes isolated outlier noise.
+  - Custom GPU vertex shader dynamically **cuts away camera-facing front walls** so the room interior stays unobstructed from any orbit angle.
+- **Architectural White Model with Spatial Depth & Scale**:
+  - Upper-wall density peak-histogram fitting and Manhattan orientation alignment recover accurate room dimensions.
+  - Fuses VLM spatial priors (`distanceM`, `placement`, realistic object dimensions), filters out non-furniture architectural elements (windows, wall art, rugs, curtains), snaps wall-backed furniture flush against walls with inward orientation, and resolves floor AABB collisions.
+  - 3-point clay studio lighting, wall thickness & baseboards, grounded soft contact shadows, dynamic camera-facing wall cutaway, outer **Width / Depth / Height** 3D rulers, dashed floor distance lines, and one-tap **Iso / Top-Down / Interior** camera presets.
+- **Flexible Capture & Export**: Also supports scanning from recorded room videos, guided gyro photo capture, and multi-photo reconstruction. Persists scans locally in IndexedDB with semantic search, object renaming, 3D point-to-point distance measurement, and **`.GLB` / `.PLY` / `.JSON`** export.
+
+### Architecture
+
+| Layer | Implementation |
+| --- | --- |
+| **Frontend & 3D Rendering** | React 19 + TypeScript + Vite 7 + Three.js 0.180 (synced dual WebGL viewports, GPU point-cloud cutaway shader, parametric furniture models) |
+| **On-Device Depth & Vision** | `@huggingface/transformers` (Depth Anything V2 Small q8) + planar optical-flow DfM + depth edge mask + floor-plane metric calibration |
+| **3D Fusion & Layout Fitting** | `VoxelPointCloud` (4.5 cm 3D voxel fusion) + wall peak-histogram fitting + wall snapping, collision separation & tabletop snapping |
+| **Cloud Spatial VLM Backend** | Cloudflare Workers (Static Assets + Workers AI binding) and local Express 5 server (`server.js`) |
+
+### Getting Started
+
+#### 1. Local Development
+
+```bash
+# Install dependencies (bun or npm)
+bun install
+# or npm install
+
+# Start Vite dev server
+bun run dev
+
+# Type-check and build for production
+bun run typecheck
+bun run build
+
+# Run local Express server (http://localhost:8080)
+bun run start
+```
+
+> For local Node usage, set `GEMINI_API_KEY` or `OPENAI_API_KEY` (or configure a custom provider in the Settings modal). When deployed on Cloudflare Workers, the built-in Workers AI binding works automatically with zero configuration.
+
+#### 2. Deploy to Cloudflare Workers
+
+A ready-to-use [wrangler.jsonc](./wrangler.jsonc) with both `ASSETS` and `AI` bindings is included:
+
+```bash
+bun run build
+npx wrangler deploy
+```
+
+> Note: Mobile browsers require **HTTPS** for rear camera (`getUserMedia`) and gyroscope access. Bind a custom domain in Cloudflare if `*.workers.dev` is restricted on your network.
+
+### License
+
+MIT
