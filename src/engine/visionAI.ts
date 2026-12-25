@@ -1,3 +1,4 @@
+import { sampleObjectColors } from './objectColor';
 import type {
   BoundingBox2D,
   CameraPose,
@@ -60,9 +61,10 @@ const LABEL_MAP: Record<string, { zh: string; category: ObjectCategory }> = {
   vase: { zh: '花瓶摆件', category: 'small_item' },
   backpack: { zh: '双肩包', category: 'small_item' },
   handbag: { zh: '手提包', category: 'small_item' },
-  suitcase: { zh: '行李箱', category: 'small_item' },
+  suitcase: { zh: '行李箱', category: 'luggage' },
   refrigerator: { zh: '冰箱', category: 'fridge' },
-  microwave: { zh: '微波炉/电器', category: 'small_item' },
+  microwave: { zh: '微波炉', category: 'appliance' },
+  oven: { zh: '烤箱', category: 'appliance' },
   lamp: { zh: '台灯', category: 'lamp' },
   wardrobe: { zh: '衣柜', category: 'wardrobe' },
   shelf: { zh: '书架/置物架', category: 'shelf' },
@@ -655,6 +657,7 @@ export async function detectFurniture(
         score: d.score,
         box,
         cropDataUrl: cropBoxFromCanvas(canvas, box),
+        ...sampleObjectColors(canvas, box, mapped.category),
       };
     });
 }

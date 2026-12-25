@@ -383,6 +383,8 @@ export function buildTargetScan(pictures: TargetPicture[], solution: TargetSolut
     rotationY: 0,
     frameFirstSeen: Math.min(...pictures.map((p) => p.frameIdx)),
     thumbnailUrl: best.sighting.thumbnailUrl,
+    primaryColor: best.sighting.primaryColor,
+    accentColor: best.sighting.accentColor,
     supportSurface: 'floor',
     placement: 'center',
   };

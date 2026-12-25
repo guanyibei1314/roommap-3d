@@ -2076,3 +2076,124 @@ body,
     gap: 4px;
   }
 }
+
+/* Object colours, selected object card and live view toggles */
+.color-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  flex-shrink: 0;
+}
+
+.obj-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.selected-obj-card {
+  position: absolute;
+  left: 12px;
+  bottom: 76px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(360px, calc(100% - 24px));
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.88);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #f8fafc;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.28);
+}
+
+.sel-card-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  flex-shrink: 0;
+}
+
+.sel-card-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.sel-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.3;
+}
+
+.sel-cat-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.sel-card-meta {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sel-card-close {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.sel-card-close:hover {
+  color: #ffffff;
+}
+
+.live-floating-toggles {
+  position: absolute;
+  right: 10px;
+  top: 42px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.live-floating-toggles .live-color-toggle {
+  position: static;
+}
+
+/* Leave room for the camera presets beside it */
+.dual-viewport:not(.is-live) .pane-badge.light {
+  max-width: calc(100% - 226px);
+}
+
+@media (max-width: 900px) {
+  .dual-viewport:not(.is-live) .pane-badge.light {
+    max-width: calc(100% - 24px);
+  }
+
+  /* The dock and the camera presets take the lower edge */
+  .selected-obj-card {
+    top: 46px;
+    bottom: auto;
+    padding: 6px 10px;
+  }
+}

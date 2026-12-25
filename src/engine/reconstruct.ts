@@ -10,6 +10,7 @@ import {
   visibleTopY,
 } from './roomFitter';
 import { ASSUMED_ROOM, metricDepthFromRoom, type DepthFrame } from './roomSolver';
+import { sampleObjectColors } from './objectColor';
 import { cropBoxFromCanvas, loadImageToCanvas, type FrameVisionResult } from './visionAI';
 import { isCloudVlmConfigured } from './vlmRequest';
 import { VoxelPointCloud } from './voxelCloud';
@@ -79,7 +80,10 @@ async function recognizeFrames(
       );
       const known = [...new Set([...replies.values()].flatMap((r) => r.sightings.map((s) => s.name)))];
       const reply = await recognizeImage(settings.vlm, canvas.toDataURL('image/jpeg', 0.85), known.slice(0, 16));
-      for (const s of reply.sightings) s.thumbnailUrl = cropBoxFromCanvas(canvas, s.box);
+      for (const s of reply.sightings) {
+        s.thumbnailUrl = cropBoxFromCanvas(canvas, s.box);
+        Object.assign(s, sampleObjectColors(canvas, s.box, s.category));
+      }
       replies.set(fr.keyframe, reply);
       onProgress?.({
         stage: 'vlm_refine',
@@ -125,6 +129,8 @@ export async function reconstructAndFitRoom(
       confidence: d.score,
       box: d.box,
       thumbnailUrl: d.cropDataUrl,
+      primaryColor: d.primaryColor,
+      accentColor: d.accentColor,
     }));
 
   const recognized = inputFrames

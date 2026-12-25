@@ -248,7 +248,7 @@ with sync_playwright() as p:
             wait_render(page, 800)
             save_shot(page, "02-demo-desktop-pointcloud.png")
 
-            page.locator(".layout-switcher button", has_text="白模").click()
+            page.locator(".layout-switcher button", has_text="模型").click()
             wait_render(page, 800)
             save_shot(page, "03-demo-desktop-whitemodel-iso.png")
 
@@ -367,7 +367,7 @@ with sync_playwright() as p:
             wait_render(page, 800)
             save_shot(page, "13-live-desktop-final-pointcloud.png")
 
-            page.locator(".layout-switcher button", has_text="白模").click()
+            page.locator(".layout-switcher button", has_text="模型").click()
             page.locator('[data-camera-preset="iso"]').click()
             wait_render(page, 800)
             save_shot(page, "14-live-desktop-final-whitemodel-iso.png")
@@ -462,7 +462,7 @@ with sync_playwright() as p:
                 wait_render(page, 800)
                 save_shot(page, "19-batch-desktop-pointcloud.png")
 
-                page.locator(".layout-switcher button", has_text="白模").click()
+                page.locator(".layout-switcher button", has_text="模型").click()
                 page.locator('[data-camera-preset="iso"]').click()
                 wait_render(page, 800)
                 save_shot(page, "20-batch-desktop-whitemodel-iso.png")
@@ -495,7 +495,7 @@ with sync_playwright() as p:
         wait_render(mpage, 800)
         save_shot(mpage, "08-demo-mobile-pointcloud.png")
 
-        mpage.locator(".layout-switcher button", has_text="白模").click()
+        mpage.locator(".layout-switcher button", has_text="模型").click()
         mpage.locator('[data-camera-preset="top"]').click()
         wait_render(mpage, 800)
         save_shot(mpage, "09-demo-mobile-whitemodel-top.png")

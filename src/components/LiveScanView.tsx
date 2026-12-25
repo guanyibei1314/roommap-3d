@@ -16,7 +16,12 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { DualViewport3D, type PointColorMode, type ViewLayoutMode } from './DualViewport3D';
+import {
+  DualViewport3D,
+  type ModelRenderMode,
+  type PointColorMode,
+  type ViewLayoutMode,
+} from './DualViewport3D';
 import { SimRoomRenderer } from './simRoomRenderer';
 import { cameraAnglesFromOrientation } from '../engine/deviceOrientation';
 import { LiveRoomMapper } from '../engine/liveMapper';
@@ -92,6 +97,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   const [isScanning, setIsScanning] = useState(false);
   const [layoutMode, setLayoutMode] = useState<ViewLayoutMode>('split');
   const [pointColorMode, setPointColorMode] = useState<PointColorMode>('rgb');
+  const [modelRenderMode, setModelRenderMode] = useState<ModelRenderMode>('realistic');
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null);
   const [liveScan, setLiveScan] = useState<RoomScanResult | null>(null);
   const [stats, setStats] = useState<ExtendedLiveStats>(INITIAL_STATS);
@@ -187,7 +193,6 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     }
   }, [stopCameraStream]);
 
-  // Initialize mapper and camera when modal opens
   useEffect(() => {
     if (!open) {
       mountedRef.current = false;
@@ -282,7 +287,6 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     };
   }, [open, cameraState]);
 
-  // Initialize & dispose Three.js 3D virtual room simulator when in 'sim' mode
   useEffect(() => {
     if (!open || cameraState !== 'sim') {
       if (simRendererRef.current) {
@@ -458,6 +462,9 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
         cls: 'vlm-ok',
       };
     }
+    if (stats.vlmStatus === 'used_up') {
+      return { text: '云端额度用完，改用本机识别', cls: 'vlm-err' };
+    }
     if (stats.vlmStatus === 'error') {
       return { text: '云端重试中', cls: 'vlm-err' };
     }
@@ -474,7 +481,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   })();
 
   const cameraHint = (() => {
-    if (cameraState === 'sim') return '模拟演示流运行中 · 正在实时生成 3D 点云与白模';
+    if (cameraState === 'sim') return '模拟演示流运行中 · 正在实时生成 3D 点云与房间模型';
     if (isTargetScan) {
       if (stats.depthModel.state !== 'ready' && stats.objectCount === 0) return '正在准备深度模型，点云马上出来，先对准目标';
       if (stats.targetFrame === 'missing') {
@@ -494,6 +501,10 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     }
     return '竖屏握持手机，站在原地缓慢转一整圈';
   })();
+  const nextModelMode = (): ModelRenderMode =>
+    modelRenderMode === 'realistic' ? 'hybrid' : modelRenderMode === 'hybrid' ? 'clay' : 'realistic';
+  const modelModeLabel =
+    modelRenderMode === 'realistic' ? '实景材质' : modelRenderMode === 'hybrid' ? '虚实融合' : '建筑白模';
 
   return (
     <div className="live-studio-overlay">
@@ -549,10 +560,10 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
           <button
             className={layoutMode === 'whitemodel' ? 'active' : ''}
             onClick={() => setLayoutMode('whitemodel')}
-            title="仅白模"
+            title="仅 3D 模型"
           >
             <Layers size={13} />
-            <span>白模</span>
+            <span>模型</span>
           </button>
         </div>
       </header>
@@ -693,6 +704,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
               scan={liveScan}
               layoutMode={layoutMode}
               pointColorMode={pointColorMode}
+              modelRenderMode={modelRenderMode}
               syncCameras={true}
               showThumbnails={true}
               replayFrame={-1}
@@ -703,20 +715,30 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
             />
           )}
 
-          <button
-            className="live-color-toggle"
-            onClick={() => setPointColorMode((m) => (m === 'height' ? 'rgb' : 'height'))}
-            title="切换点云配色"
-          >
-            <Palette size={13} />
-            <span>{pointColorMode === 'height' ? '高度彩虹' : '真实色彩'}</span>
-          </button>
+          <div className="live-floating-toggles">
+            <button
+              className="live-color-toggle"
+              onClick={() => setModelRenderMode(nextModelMode())}
+              title="切换 3D 建模风格（实景材质 / 虚实融合 / 建筑白模）"
+            >
+              <Layers size={13} />
+              <span>{modelModeLabel}</span>
+            </button>
+            <button
+              className="live-color-toggle"
+              onClick={() => setPointColorMode((m) => (m === 'height' ? 'rgb' : 'height'))}
+              title="切换点云配色"
+            >
+              <Palette size={13} />
+              <span>{pointColorMode === 'height' ? '高度彩虹' : '真实色彩'}</span>
+            </button>
+          </div>
 
           {stats.frameCount === 0 && (
             <div className="live-empty-banner">
               {isTargetScan
                 ? '对准一个物体或建筑，绕着它走，这里会显示它的模型和尺寸'
-                : '竖屏原地缓慢转一整圈，3D 点云与家具白模将在此实时生长'}
+                : '竖屏原地缓慢转一整圈，3D 点云与房间模型将在此实时生长'}
             </div>
           )}
         </section>

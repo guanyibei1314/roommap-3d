@@ -19,6 +19,8 @@ export interface Sighting {
   /** The vision model's idea of how large such a thing usually is [m]. */
   typical?: { width?: number; height?: number };
   thumbnailUrl?: string;
+  primaryColor?: string;
+  accentColor?: string;
 }
 
 export interface RecognitionReply {

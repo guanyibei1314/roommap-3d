@@ -58,7 +58,8 @@ import {
   toDepthResult,
   toGrayscale,
 } from './visionAI';
-import { isCloudVlmConfigured } from './vlmRequest';
+import { isCloudVlmConfigured, QuotaUsedUpError } from './vlmRequest';
+import { sampleObjectColors } from './objectColor';
 import { VoxelPointCloud } from './voxelCloud';
 
 const DEG = Math.PI / 180;
@@ -173,7 +174,9 @@ class ScratchCanvas {
 export class LiveRoomMapper {
   private readonly settings: ScanSettings;
   private readonly onUpdate: (update: LiveMapperUpdate) => void;
-  private readonly useCloud: boolean;
+  private useCloud: boolean;
+  /** The cloud allowance ran out during this scan, so the phone recognises the rest itself. */
+  private cloudUsedUp = false;
 
   private sessionId = '';
   /** Bumped on reset and finish so that late replies are ignored. */
@@ -608,7 +611,10 @@ export class LiveRoomMapper {
     try {
       const reply = await this.askForContents(v);
       if (gen !== this.generation) return;
-      for (const s of reply.sightings) s.thumbnailUrl = cropBoxFromCanvas(v.canvas, s.box);
+      for (const s of reply.sightings) {
+        s.thumbnailUrl = cropBoxFromCanvas(v.canvas, s.box);
+        Object.assign(s, sampleObjectColors(v.canvas, s.box, s.category));
+      }
       v.reply = reply;
       v.state = 'done';
       this.consecutiveFailures = 0;
@@ -620,6 +626,14 @@ export class LiveRoomMapper {
     } catch (err) {
       if (gen !== this.generation) return;
       this.lastError = err instanceof Error ? err.message : '识别请求失败';
+      if (err instanceof QuotaUsedUpError && this.usesModels && !this.isTargetScan) {
+        this.cloudUsedUp = true;
+        this.useCloud = false;
+        this.loadModels();
+        v.state = 'waiting';
+        v.attempts = 0;
+        return;
+      }
       v.state = v.attempts < RECOGNITION_ATTEMPTS ? 'waiting' : 'failed';
       v.retryAt = nowMs() + 3000;
       this.consecutiveFailures++;
@@ -913,7 +927,7 @@ export class LiveRoomMapper {
     const depth =
       this.depthEngine() === 'dfm_planar' ? '平面光流DfM' : this.measured ? 'AI深度' : 'AI深度(未能测出尺寸)';
     const cloud = this.settings.vlm.provider === 'builtin' ? '内置云端视觉模型' : '云端 VLM';
-    return this.useCloud && this.replies().length > 0
+    return (this.useCloud || this.cloudUsedUp) && this.replies().length > 0
       ? `实时 ${depth} + 3D体素 + ${cloud}`
       : `实时纯本地 ${depth} + 3D体素建图`;
   }
@@ -1019,7 +1033,9 @@ export class LiveRoomMapper {
         ? this.targetSummary()
         : `实时采集 ${this.acceptedFrames} 帧、融合 ${pointCloud.count.toLocaleString()} 个体素点云，识别出 ${this.objects.length} 件家具和物品。`,
       pipelineMode: this.pipelineLabel(),
-      vlmError: missing
+      vlmError: this.cloudUsedUp
+        ? `${this.lastError}。${modelStatus('detector').state === 'ready' ? '其余画面由手机本机识别，准确度较低' : '其余画面没有识别'}`
+        : missing
         ? describeRecognitionFailure(replies.length, asked, this.lastError ?? '扫描结束时识别结果尚未返回')
         : undefined,
       pointCloud,
@@ -1108,6 +1124,7 @@ export class LiveRoomMapper {
   }
 
   private vlmStatus(): LiveMapperStats['vlmStatus'] {
+    if (this.cloudUsedUp) return 'used_up';
     if (this.recognitionInFlight > 0) return 'analyzing';
     if (this.consecutiveFailures > 0) return 'error';
     return this.replies().length > 0 ? 'ready' : 'idle';

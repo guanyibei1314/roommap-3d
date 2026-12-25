@@ -13,6 +13,15 @@ export class HttpError extends Error {
   }
 }
 
+/** The code the app uses to tell a used-up daily quota from a passing failure. */
+export const QUOTA_USED_UP = 'quota_used_up';
+
+/** Workers AI ends the day's free allocation with error 4006. */
+export function isQuotaError(err) {
+  const message = err instanceof Error ? err.message : String(err ?? '');
+  return /\b4006\b|daily free allocation/i.test(message);
+}
+
 function isLoopbackHost(hostname) {
   return hostname === 'localhost' || hostname === '[::1]' || /^127(?:\.\d+){3}$/.test(hostname);
 }

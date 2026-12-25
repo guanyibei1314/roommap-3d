@@ -5,6 +5,7 @@ import {
   getMedianDepthInBox,
   isTabletopCategory,
   isStandingAirConditioner,
+  isWallOpening,
   maxHeight,
   maxWidth,
   normalizeObjectCategoryAndSize,
@@ -79,11 +80,16 @@ const LOOKALIKES: ObjectCategory[][] = [
   ['wardrobe', 'shelf', 'cabinet'],
   ['wardrobe', 'fridge'],
   ['cabinet', 'washer', 'table'],
-  ['table', 'shelf'],
+  ['table', 'nightstand', 'shelf'],
   ['chair', 'sofa'],
   ['sofa', 'bed'],
   ['plant', 'small_item'],
   ['lamp', 'small_item'],
+  ['nightstand', 'table', 'cabinet'],
+  ['lamp', 'fan'],
+  ...(['appliance', 'trash_bin', 'luggage', 'fan'] as const).map((c): ObjectCategory[] => [c, 'small_item']),
+  ['door', 'window'],
+  ['door', 'wardrobe'],
 ];
 
 function clamp(v: number, min: number, max: number): number {
@@ -110,6 +116,45 @@ function direction(u: number, v: number, pose: CameraPose, aspect: number) {
 
 function isTabletop(s: Sighting): boolean {
   return !/落地灯/.test(s.name) && (isTabletopCategory(s.category) || s.placement === 'on_surface');
+}
+
+/** Where a horizontal ray leaves the room, in the room's own axes with its corner at the origin. */
+function hitWall([px, pz]: [number, number], bearing: number, room: RoomBox) {
+  const [cos, sin] = [Math.cos(room.rotation), Math.sin(room.rotation)];
+  const from = [px * cos - pz * sin, px * sin + pz * cos];
+  const dir = [-Math.sin(bearing - room.rotation), -Math.cos(bearing - room.rotation)];
+  const bounds = [[room.minX, room.maxX], [room.minZ, room.maxZ]];
+  const [tx, tz] = [0, 1].map((k) =>
+    Math.abs(dir[k]) < 1e-6 ? Infinity : Math.max(0, (bounds[k][dir[k] > 0 ? 1 : 0] - from[k]) / dir[k])
+  );
+  /** Axis the wall is perpendicular to. */
+  const axis = tx < tz ? 0 : 1;
+  const distance = Math.min(tx, tz);
+  return { from, dir, axis, distance, at: [0, 1].map((k) => from[k] + dir[k] * distance), bounds };
+}
+
+/** Stretch of the wall that a bearing range covers: its middle, width and direction. */
+function openingOnWall(position: [number, number], azimuth: Interval, room: RoomBox) {
+  const hit = hitWall(position, centre(azimuth), room);
+  const { axis, dir, bounds } = hit;
+  const along = 1 - axis;
+  const ends = [azimuth.min, azimuth.max].map((bearing) => {
+    const edge = [-Math.sin(bearing - room.rotation), -Math.cos(bearing - room.rotation)];
+    // A ray that misses this wall ends at the corner it passes
+    const t = (hit.at[axis] - hit.from[axis]) / edge[axis];
+    const v = t > 0 && Number.isFinite(t) ? hit.from[along] + edge[along] * t : Math.sign(edge[along]) * Infinity;
+    return clamp(v, bounds[along][0], bounds[along][1]);
+  });
+  const middle = [...hit.at];
+  middle[along] = (ends[0] + ends[1]) / 2;
+  return {
+    distance: hit.distance,
+    width: Math.abs(ends[1] - ends[0]),
+    x: middle[0] - (bounds[0][0] + bounds[0][1]) / 2,
+    z: middle[1] - (bounds[1][0] + bounds[1][1]) / 2,
+    // It faces back into the room
+    rotationY: axis === 0 ? (dir[0] > 0 ? -Math.PI / 2 : Math.PI / 2) : dir[1] > 0 ? Math.PI : 0,
+  };
 }
 
 function frontDistance(
@@ -149,7 +194,7 @@ function frontDistance(
   return { distance: guess ?? fromMap ?? 2.2, measured: false };
 }
 
-function placeSighting(s: Sighting, view: RecognizedView, viewIdx: number): Placed {
+function placeSighting(s: Sighting, view: RecognizedView, viewIdx: number, room: RoomBox): Placed {
   const { pose, aspect } = view;
   const { x, y, w, h } = s.box;
   const mid = direction(x + w / 2, y + h / 2, pose, aspect);
@@ -163,7 +208,10 @@ function placeSighting(s: Sighting, view: RecognizedView, viewIdx: number): Plac
     min: direction(x + w / 2, y + h, pose, aspect).elevation,
     max: direction(x + w / 2, y, pose, aspect).elevation,
   };
-  const { distance, measured } = frontDistance(s, view, elevation);
+  // Depth networks see through glass and open doors, but the wall around them is known
+  const { distance, measured } = isWallOpening(s.category)
+    ? { distance: hitWall([pose.position[0], pose.position[2]], mid.azimuth, room).distance, measured: true }
+    : frontDistance(s, view, elevation);
   return {
     sighting: s,
     viewIdx,
@@ -202,8 +250,8 @@ export function furnitureInFrame(
   const boxes: BoundingBox2D[] = [];
   for (const view of views) {
     if (Math.abs(wrap(view.pose.yaw - yaw)) > 1.2) continue;
-    for (const { box, confidence } of view.sightings) {
-      if (confidence < 0.5) continue;
+    for (const { box, confidence, category } of view.sightings) {
+      if (confidence < 0.5 || isWallOpening(category)) continue;
       const us: number[] = [];
       const vs: number[] = [];
       for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
@@ -409,6 +457,40 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
   const tabletop =
     !/落地灯/.test(name) && (isTabletopCategory(category) || placement === 'on_surface');
 
+  const topConfidence = Math.max(...agreeing.map((m) => m.sighting.confidence));
+  const doubt = (1 - topConfidence) * Math.pow(0.6, members.length - 1);
+  const { rawLabel, thumbnailUrl, note, primaryColor, accentColor } = best.sighting;
+  const common = {
+    id: '',
+    name,
+    rawLabel,
+    category,
+    confidence: Number(clamp(1 - doubt, 0.3, 0.98).toFixed(2)),
+    frameFirstSeen: Math.min(...members.map((m) => views[m.viewIdx].frameIdx)),
+    thumbnailUrl,
+    note,
+    primaryColor,
+    accentColor,
+  };
+
+  if (isWallOpening(category)) {
+    const { pose } = views[best.viewIdx];
+    const range = options.matchBy === 'bearing' ? mergeAzimuth(agreeing) : best.azimuth;
+    const spot = openingOnWall([pose.position[0], pose.position[2]], range, options.room);
+    const heightAt = (elevation: number) =>
+      clamp(pose.position[1] + spot.distance * Math.tan(clamp(elevation, -1.2, 1.2)), 0, options.structure.height);
+    const [bottom, top] = [heightAt(best.elevation.min), heightAt(best.elevation.max)];
+    return normalizeObjectCategoryAndSize({
+      ...common,
+      position: [Number(spot.x.toFixed(2)), Number(bottom.toFixed(2)), Number(spot.z.toFixed(2))],
+      size: [spot.width, top - bottom, DEFAULT_DIMS[category][2]],
+      rotationY: spot.rotationY,
+      supportSurface: 'wall',
+      placement: 'on_wall',
+      distanceM: Number(clamp(spot.distance, 0.4, 9).toFixed(2)),
+    });
+  }
+
   const measured = members.filter((m) => m.distanceMeasured);
   const distance = median((measured.length ? measured : members).map((m) => m.distance));
   const def = DEFAULT_DIMS[category];
@@ -447,21 +529,11 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
   const x = wx * cos - wz * sin - (room.minX + room.maxX) / 2;
   const z = wx * sin + wz * cos - (room.minZ + room.maxZ) / 2;
 
-  const topConfidence = Math.max(...agreeing.map((m) => m.sighting.confidence));
-  const doubt = (1 - topConfidence) * Math.pow(0.6, members.length - 1);
-  const firstFrame = Math.min(...members.map((m) => views[m.viewIdx].frameIdx));
   return normalizeObjectCategoryAndSize({
-    id: '',
-    name,
-    rawLabel: best.sighting.rawLabel,
-    category,
-    confidence: Number(clamp(1 - doubt, 0.3, 0.98).toFixed(2)),
+    ...common,
     position: [Number(x.toFixed(2)), tabletop ? 0.75 : category === 'ac' ? Number(bottom.toFixed(2)) : 0, Number(z.toFixed(2))],
     size: [Number(width.toFixed(2)), Number(height.toFixed(2)), def[2]],
     rotationY: Math.round((bearing - room.rotation) / (Math.PI / 2)) * (Math.PI / 2),
-    frameFirstSeen: firstFrame,
-    thumbnailUrl: best.sighting.thumbnailUrl,
-    note: best.sighting.note,
     supportSurface: tabletop ? 'tabletop' : 'floor',
     placement,
     distanceM: Number(clamp(distance, 0.4, 9).toFixed(2)),
@@ -475,7 +547,7 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
  */
 export function fuseSightings(views: RecognizedView[], options: FusionOptions): FittedObject3D[] {
   const placed = views.map((view, i) =>
-    dropRepeats(view.sightings).map((s) => placeSighting(s, view, i))
+    dropRepeats(view.sightings).map((s) => placeSighting(s, view, i, options.room))
   );
   let clusters = buildClusters(placed, options);
   if (options.matchBy === 'bearing') {

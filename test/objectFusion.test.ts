@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { dominantColors } from '../src/engine/objectColor';
 import { furnitureInFrame, fuseSightings, type RecognizedView } from '../src/engine/objectFusion';
 import type { Sighting } from '../src/engine/recognition';
 import { createDefaultRoomStructure } from '../src/engine/roomFitter';
@@ -83,6 +84,54 @@ describe('furniture fusion', () => {
     const [tv, cabinet] = ['电视', '电视柜'].map((n) => out.find((o) => o.name === n)!);
     expect(Math.abs(tv.position[0] - cabinet.position[0])).toBeLessThan(0.15);
     expect(tv.position[1]).toBeGreaterThan(0.3);
+  });
+
+  test('a window sits in the wall where it was seen, whatever the depth behind the glass', () => {
+    // 1.8 m to the north wall: 1.6 m wide, from 0.9 m to 2.1 m above the floor
+    const yOf = (height: number) => 0.5 - (height - 1.35) / 1.8 / TAN_Y / 2;
+    const xOf = (x: number) => 0.5 + x / 1.8 / TAN_X / 2;
+    const box = { x: xOf(-0.8), y: yOf(2.1), w: xOf(0.8) - xOf(-0.8), h: yOf(0.9) - yOf(2.1) };
+    const pane: Sighting = { name: '窗户', category: 'window', rawLabel: 'vlm', confidence: 0.9, box };
+    const [out] = fuse([view(0, [pane])]);
+    expect(out).toMatchObject({ category: 'window', supportSurface: 'wall', placement: 'on_wall', rotationY: 0 });
+    expect(out.position[0]).toBeCloseTo(0, 1);
+    expect(out.position[1]).toBeCloseTo(0.9, 1);
+    expect(out.position[2]).toBeCloseTo(-1.8 + 0.085, 2);
+    expect(out.size[0]).toBeCloseTo(1.6, 1);
+    expect(out.size[1]).toBeCloseTo(1.2, 1);
+  });
+
+  test('a door is found on the wall to the left and does not push furniture away', () => {
+    const door = (yaw: number) => ({ ...seen(yaw, 78, 102, '房门', 'door' as ObjectCategory), box: { ...seen(yaw, 78, 102, '房门', 'door').box, y: 0.1, h: 0.85 } });
+    const chair = seen(90, 70, 85, '椅子', 'chair');
+    const out = fuse([view(90, [door(90), chair]), view(75, [door(75)])]);
+    const found = out.find((o) => o.category === 'door')!;
+    expect(found.position[0]).toBeCloseTo(-2.1 + 0.085, 2);
+    expect(found.position[1]).toBe(0);
+    expect(found.rotationY).toBeCloseTo(Math.PI / 2);
+    expect(Math.abs(found.position[2])).toBeLessThan(0.15);
+    const alone = fuse([view(90, [chair])])[0];
+    expect(out.find((o) => o.category === 'chair')!.position).toEqual(alone.position);
+  });
+});
+
+describe('object colours', () => {
+  /** Paints a scene from a function of the position, 0 to 1. */
+  const paint = (color: (x: number, y: number) => number[]) => {
+    const n = 48;
+    const rgba = new Uint8ClampedArray(n * n * 4);
+    for (let i = 0; i < n * n; i++) rgba.set([...color(((i % n) + 0.5) / n, (Math.floor(i / n) + 0.5) / n), 255], i * 4);
+    return dominantColors(rgba, n, n, { x: 0.2, y: 0.2, w: 0.6, h: 0.6 });
+  };
+  const [wall, red, dark] = [[235, 232, 225], [180, 40, 30], [30, 34, 40]];
+
+  test('the wall around a thing that fills little of its box is not its colour', () => {
+    const chair = paint((x, y) => (x > 0.35 && x < 0.65 && y > 0.45 && y < 0.8 ? (y > 0.65 ? dark : red) : wall));
+    expect(chair).toEqual({ primaryColor: '#b4281e', accentColor: '#1e2228' });
+  });
+
+  test('a white wardrobe in front of a white wall is white', () => {
+    expect(paint(() => wall)).toEqual({ primaryColor: '#ebe8e1', accentColor: undefined });
   });
 });
 
