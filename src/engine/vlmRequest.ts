@@ -1,4 +1,8 @@
 import type { VlmConfig } from '../types';
+import { QUOTA_USED_UP } from '../../shared/vlmGuards.js';
+
+/** The free cloud allowance is gone for today; asking again is pointless. */
+export class QuotaUsedUpError extends Error {}
 
 export function isCloudVlmConfigured(vlm: VlmConfig): boolean {
   return vlm.enabled && (vlm.provider === 'builtin' || Boolean(vlm.apiKey.trim()));
@@ -35,6 +39,7 @@ export async function requestVlm(
   const data = await resp.json().catch(() => null);
   if (!resp.ok) {
     const detail = typeof data?.error === 'string' ? data.error.trim() : '';
+    if (data?.code === QUOTA_USED_UP) throw new QuotaUsedUpError(detail);
     throw new Error(detail || `识别服务返回 HTTP ${resp.status}`);
   }
   if (!data || typeof data !== 'object') throw new Error('识别服务返回了无效数据');

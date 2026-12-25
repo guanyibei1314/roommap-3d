@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import worker from '../worker/index.js';
 import { DEPTH_MODEL_ID, DEPTH_MODEL_REVISION, resolveModelFile } from '../shared/modelFiles.js';
-import { isAllowedOrigin, resolveCustomBaseUrl } from '../shared/vlmGuards.js';
+import { QUOTA_USED_UP, isAllowedOrigin, resolveCustomBaseUrl } from '../shared/vlmGuards.js';
 import { extractJsonObject, normalizeRecognitionReply, recognitionTask } from '../shared/vlmRecognition.js';
 
 const MODEL_FOLDER = `/hf/${DEPTH_MODEL_ID}/resolve/${DEPTH_MODEL_REVISION}/`;
@@ -101,10 +101,16 @@ describe('express server', () => {
 });
 
 describe('cloudflare worker', () => {
-  const run = async ({ body = {}, headers = {}, reply = GOOD_REPLY, limited = false } = {}) => {
+  const run = async ({ body = {}, headers = {}, reply = GOOD_REPLY, limited = false, failure } = {}) => {
     const models = [];
     const env = {
-      AI: { run: async (m) => (models.push(m), { response: reply }) },
+      AI: {
+        run: async (m) => {
+          models.push(m);
+          if (failure) throw new Error(failure);
+          return { response: reply };
+        },
+      },
       VLM_RATE_LIMITER: { limit: async () => ({ success: !limited }) },
     };
     const res = await worker.fetch(
@@ -151,6 +157,28 @@ describe('cloudflare worker', () => {
     const r = await run({ reply: 'no json here' });
     expect(r.status).toBe(502);
     expect(r.models).toHaveLength(2);
+  });
+
+  test('says when the free allowance is used up instead of trying the next model', async () => {
+    const r = await run({ failure: '4006: you have used up your daily free allocation of 10,000 neurons' });
+    expect([r.status, r.json.code]).toEqual([429, QUOTA_USED_UP]);
+    expect(r.models).toHaveLength(1);
+    const other = await run({ failure: '3040: capacity temporarily exceeded' });
+    expect([other.status, other.json.code]).toEqual([500, undefined]);
+    expect(other.models).toHaveLength(2);
+  });
+
+  test('only files named after their content are cached for good', async () => {
+    const cacheOf = async (path, type) => {
+      const env = { ASSETS: { fetch: async () => new Response('x', { headers: { 'Content-Type': type } }) } };
+      const res = await worker.fetch(new Request(`https://app.example${path}`), env);
+      return res.headers.get('Cache-Control').includes('immutable');
+    };
+    expect(await cacheOf('/assets/engine-Ab3_x-9Z.js', 'text/javascript')).toBe(true);
+    // A file of an older version: the start page comes back in its place
+    expect(await cacheOf('/assets/engine-Ab3_x-9Z.js', 'text/html')).toBe(false);
+    expect(await cacheOf('/', 'text/html')).toBe(false);
+    expect(await cacheOf('/assets/vision.worker.js', 'text/javascript')).toBe(false);
   });
 });
 
@@ -201,6 +229,17 @@ test('low cabinets and appliances are told apart from tall wardrobes', () => {
   expect(normalizeRecognitionReply({ objects }).objects.map((o) => o.category)).toEqual([
     'cabinet', 'cabinet', 'fridge', 'washer', 'ac', 'small_item', 'wardrobe', 'small_item',
   ]);
+});
+
+test('doors and windows are kept, what hangs in front of them is not', () => {
+  const names = ['房门', '落地窗', '飘窗', '窗帘', '柜门', '推拉门衣柜', '床头柜', '行李箱', '饮水机', '垃圾桶', '落地扇', '墙'];
+  const objects = names.map((name) => ({ name, category: 'small_item', confidence: 0.9, box_2d: [100, 100, 500, 500] }));
+  const out = normalizeRecognitionReply({ objects }).objects;
+  expect(out.map((o) => `${o.name}:${o.category}`)).toEqual([
+    '房门:door', '落地窗:window', '飘窗:window', '推拉门衣柜:wardrobe', '床头柜:nightstand', '行李箱:luggage',
+    '饮水机:appliance', '垃圾桶:trash_bin', '落地扇:fan',
+  ]);
+  expect(out[0].placement).toBe('on_wall');
 });
 
 test('an outdoor target keeps its box, kind and usual size', () => {

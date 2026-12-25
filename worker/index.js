@@ -1,8 +1,10 @@
 import {
   HttpError,
   MAX_BODY_BYTES,
+  QUOTA_USED_UP,
   assertImageAllowed,
   isAllowedOrigin,
+  isQuotaError,
   requireParsedReply,
   sanitizeKnownNames,
 } from '../shared/vlmGuards.js';
@@ -14,7 +16,7 @@ import {
   runGeminiVlm,
   runOpenAiCompatibleVlm,
 } from '../shared/vlmRecognition.js';
-import { CROSS_ORIGIN_ISOLATION_HEADERS, resolveModelFile } from '../shared/modelFiles.js';
+import { CROSS_ORIGIN_ISOLATION_HEADERS, HASHED_FILE_RE, resolveModelFile } from '../shared/modelFiles.js';
 
 const DEFAULT_BUILTIN_MODEL = '@cf/google/gemma-4-26b-a4b-it';
 const FALLBACK_BUILTIN_MODEL = '@cf/mistralai/mistral-small-3.1-24b-instruct';
@@ -151,6 +153,7 @@ async function runBuiltinWorkersAi(env, prompt, dataUri) {
       );
     } catch (err) {
       lastError = err;
+      if (isQuotaError(err)) break; // Shared by all models
       console.error(
         JSON.stringify({
           event: 'workers_ai_run_error',
@@ -184,7 +187,11 @@ async function serveStaticAsset(request, env, url) {
   const headers = new Headers(assetRes.headers);
 
   headers.delete('etag');
-  headers.set('Cache-Control', 'no-cache');
+  // Built files carry a hash of their content in the name. A missing one is answered with the
+  // start page, which must not be kept under that name.
+  const isPage = (headers.get('Content-Type') ?? '').startsWith('text/html');
+  const isBuiltFile = assetRes.ok && !isPage && HASHED_FILE_RE.test(url.pathname);
+  headers.set('Cache-Control', isBuiltFile ? 'public, max-age=31536000, immutable' : 'no-cache');
 
   const explicitMime = resolveMimeType(url.pathname);
   if (explicitMime) {
@@ -308,6 +315,10 @@ export default {
             message: err instanceof Error ? err.message : String(err),
           })
         );
+        if (isQuotaError(err)) {
+          const error = '云端免费识别额度今天已用完，北京时间早上 8 点恢复';
+          return jsonResponse({ error, code: QUOTA_USED_UP }, 429);
+        }
         return jsonResponse(
           { error: err instanceof Error ? err.message : 'VLM 请求失败' },
           status

@@ -12,7 +12,7 @@ import {
   type RawDetection,
 } from './inferenceProtocol';
 import type { DepthFrame, RoomSolution, ViewScaleHint } from './roomSolver';
-import type { TargetSolution, TargetView } from './targetSolver';
+import type { TargetPicture, TargetScan } from './targetScan';
 
 export interface ModelStatus {
   state: 'idle' | 'loading' | 'ready' | 'failed';
@@ -175,9 +175,9 @@ export function solveRoomInBackground(
   return call('solve', { frames: plain, camera });
 }
 
-export function solveTargetInBackground(
-  views: TargetView[],
+export function scanTargetInBackground(
+  pictures: TargetPicture[],
   camera: ViewScaleHint
-): Promise<TargetSolution | null> {
-  return call('solveTarget', { views, camera });
+): Promise<TargetScan | null> {
+  return call('scanTarget', { pictures, camera });
 }

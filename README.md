@@ -42,11 +42,15 @@
 - **建筑级参数化白模与空间距离感**：
   - 转满一圈后即开始用全部深度帧联合求解房间长宽高（深度网络直接输出米数，再结合约 1.35 m 的手持高度定尺度），并标注误差范围；测不准或无法测量时会明确提示，可随时输入实际尺寸校准。竖屏、原地转满一圈效果最好。
   - 每个方向自动挑最清晰的一张送云端识别；同一件家具在多张画面里的结果按方位合并、投票命名，只出现一次且被其他画面否定的误报会被剔除。识别出的家具还用来区分柜子和墙面，提高尺寸测量的稳定性。
-  - 融合云端 VLM 输出的估算距离（`distanceM`）、摆放关系（靠墙 / 墙角 / 桌面 / 中央）与真实尺寸，自动屏蔽窗户/挂画/地毯等非家具误建，并将家具按旋转后真实尺寸贴墙对齐、防碰撞穿模。
-  - 三点建筑泥塑布光、墙厚与踢脚线、柔和落地接触阴影、随视角动态切墙、外圈 **宽 / 深 / 高** 3D 尺规、地面虚线距离尺，以及 **透视 / 俯视 / 内景** 一键视角切换。
+  - 融合云端 VLM 输出的估算距离（`distanceM`）、摆放关系（靠墙 / 墙角 / 桌面 / 中央）与真实尺寸，自动屏蔽窗帘/挂画/地毯等非家具误建，并将家具按旋转后真实尺寸贴墙对齐、防碰撞穿模。
+  - 三点建筑泥塑布光、墙厚与踢脚线、柔和落地接触阴影、随视角动态切墙、外圈 **宽 / 深 / 高** 3D 尺规、地面虚线距离尺，以及 **透视 / 俯视 / 内景 / 漫游** 一键视角切换。
+- **真实色彩与三种显示风格**：
+  - **实景材质 / 虚实融合 / 建筑白模** 一键切换。家具、家电按类别建模（床头柜、矮柜、空调、冰箱、洗衣机、行李箱、垃圾桶、风扇等），颜色直接从照片里该物体的像素取样。
+  - **门和窗**也会识别并嵌进墙里：位置和宽高由拍摄方向与墙面的交点算出，不受玻璃后面景物的深度影响；随前墙剖切一起隐藏。
+- **加载与额度**：弹窗、实时建图和导出器按需加载，带内容哈希的文件长期缓存。云端免费识别额度当天用完时，室内实时扫描自动改用手机本机识别并给出提示（准确度较低）。
 - **多模式输入与多格式导出**：除实时建图外，还支持上传扫房视频、现场引导拍照与多图拼建；扫描结果本地持久化存储在 IndexedDB，支持搜索定位、重命名、空间两点测距，以及导出 **`.GLB` / `.PLY` / `.JSON`**。
 
-- **室外物体 / 建筑模式**：在实时建图界面顶部切换。对准一辆车、一个棚子或一栋房子绕着走，云端视觉模型框出目标，再由地面接触线、拍摄角度和深度联合求出宽 × 深 × 高。需要云端识别；只拍到一面时深度是猜的，目标越远越高误差越大，界面会标注误差范围并可手动校准。
+- **室外物体 / 建筑模式**：在实时建图界面顶部切换。对准一辆车、一个棚子或一栋房子绕着走，云端视觉模型框出目标，再由地面接触线、拍摄角度和深度联合求出宽 × 深 × 高。电动车这类镂空的目标会按地面和深度把背景抠掉；云端没认出时先按画面中央的物体建模。只拍到一面时深度是猜的，目标越远越高误差越大，界面会标注误差范围并可手动校准。
 
 ### 技术架构
 
@@ -153,11 +157,15 @@ npx wrangler deploy
 - **Architectural White Model with Spatial Depth & Scale**:
   - Once you have turned full circle, all depth frames are solved jointly for the room's width, depth and height (scaled by an assumed ~1.35 m hand-held camera height) with an error range. Unreliable or unmeasured sizes are labelled, and you can enter tape-measured values at any time. Works best in portrait orientation, turning a full circle on the spot.
   - Sends the sharpest picture of every direction for recognition, then merges the sightings of each object by bearing, votes on its name, and drops one-off reports that other pictures contradict. Recognized furniture also helps tell wardrobes from walls when measuring the room.
-  - Fuses VLM spatial priors (`distanceM`, `placement`, realistic object dimensions), filters out non-furniture architectural elements (windows, wall art, rugs, curtains), snaps wall-backed furniture flush against walls with inward orientation, and resolves floor AABB collisions.
-  - 3-point clay studio lighting, wall thickness & baseboards, grounded soft contact shadows, dynamic camera-facing wall cutaway, outer **Width / Depth / Height** 3D rulers, dashed floor distance lines, and one-tap **Iso / Top-Down / Interior** camera presets.
+  - Fuses VLM spatial priors (`distanceM`, `placement`, realistic object dimensions), filters out things that are not furniture (wall art, rugs, curtains), snaps wall-backed furniture flush against walls with inward orientation, and resolves floor AABB collisions.
+  - 3-point clay studio lighting, wall thickness & baseboards, grounded soft contact shadows, dynamic camera-facing wall cutaway, outer **Width / Depth / Height** 3D rulers, dashed floor distance lines, and one-tap **Iso / Top-Down / Interior / Walk-Through** camera presets.
+- **Real Colours and Three Looks**:
+  - One tap switches between **Realistic / Hybrid / Clay**. Furniture and appliances have models of their own (nightstand, cabinet, AC, fridge, washer, luggage, trash bin, fan and more), coloured from the pixels of the object in the photo.
+  - **Doors and windows** are recognised and set into the wall. Their place and size come from where the line of sight meets the wall, so the depth behind the glass does not matter. They fold away together with the wall in front.
+- **Loading and Quota**: Dialogs, live view and exporter load on demand, and files named after their content are cached for good. When the free cloud allowance of the day runs out, live indoor scans switch to recognition on the phone and say so (less accurate).
 - **Flexible Capture & Export**: Also supports scanning from recorded room videos, guided gyro photo capture, and multi-photo reconstruction. Persists scans locally in IndexedDB with semantic search, object renaming, 3D point-to-point distance measurement, and **`.GLB` / `.PLY` / `.JSON`** export.
 
-- **Outdoor Object / Building Mode**: Switch at the top of the live view, then walk around one car, shed or house. The cloud vision model finds it in each picture, and its width × depth × height are solved from where it meets the ground, the viewing angles and the depth. It needs cloud recognition. Seen from one side only, the depth is a guess, and errors grow with distance and height.
+- **Outdoor Object / Building Mode**: Switch at the top of the live view, then walk around one car, shed or house. The cloud vision model finds it in each picture, and its width × depth × height are solved from where it meets the ground, the viewing angles and the depth. Ground and background seen through thin targets such as scooters are removed, and if the cloud does not recognise the target, whatever stands in the middle of the picture is used. Seen from one side only, the depth is a guess, and errors grow with distance and height.
 
 ### Architecture
 

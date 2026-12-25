@@ -155,27 +155,31 @@ export function createDemoRoomScan(): RoomScanResult {
       size: [1.8, 0.56, 2.04],
       rotationY: 0,
       frameFirstSeen: 3,
-      note: '靠北墙与西墙，灰蓝床品与双枕',
+      note: '靠北墙与西墙，雾霾蓝床品与双枕',
       supportSurface: 'floor',
       placement: 'corner',
       distanceM: 1.44,
+      primaryColor: '#6d8299',
+      accentColor: '#c9a47a',
       thumbnailUrl: makeThumbnail('双人床', '#64748b', '#1e293b', 'bed'),
     },
     {
       id: 'obj-nightstand',
       name: '床头柜',
-      rawLabel: 'table',
-      category: 'table',
-      confidence: 0.9,
+      rawLabel: 'nightstand',
+      category: 'nightstand',
+      confidence: 0.91,
       position: [-0.04, 0, -1.57],
       size: [0.46, 0.52, 0.44],
       rotationY: 0,
       frameFirstSeen: 5,
-      note: '原木色双抽小柜',
+      note: '原木色双抽床头柜',
       supportSurface: 'floor',
       placement: 'against_wall',
       distanceM: 1.57,
-      thumbnailUrl: makeThumbnail('床头柜', '#d97706', '#451a03', 'table'),
+      primaryColor: '#d2ae82',
+      accentColor: '#efe9df',
+      thumbnailUrl: makeThumbnail('床头柜', '#d97706', '#451a03', 'nightstand'),
     },
     {
       id: 'obj-desk',
@@ -191,6 +195,8 @@ export function createDemoRoomScan(): RoomScanResult {
       supportSurface: 'floor',
       placement: 'against_wall',
       distanceM: 1.87,
+      primaryColor: '#caa374',
+      accentColor: '#334155',
       thumbnailUrl: makeThumbnail('电脑书桌', '#e2e8f0', '#1e293b', 'desk'),
     },
     {
@@ -207,6 +213,7 @@ export function createDemoRoomScan(): RoomScanResult {
       supportSurface: 'tabletop',
       placement: 'on_surface',
       distanceM: 2.0,
+      primaryColor: '#1e293b',
       thumbnailUrl: makeThumbnail('27寸显示器', '#38bdf8', '#0f172a', 'monitor'),
     },
     {
@@ -219,10 +226,11 @@ export function createDemoRoomScan(): RoomScanResult {
       size: [0.34, 0.22, 0.24],
       rotationY: 0.22,
       frameFirstSeen: 8,
-      note: '放在书桌左侧',
+      note: '银灰色轻薄本，位于书桌左侧',
       supportSurface: 'tabletop',
       placement: 'on_surface',
       distanceM: 1.54,
+      primaryColor: '#94a3b8',
       thumbnailUrl: makeThumbnail('笔记本电脑', '#818cf8', '#1e1b4b', 'laptop'),
     },
     {
@@ -239,6 +247,7 @@ export function createDemoRoomScan(): RoomScanResult {
       supportSurface: 'tabletop',
       placement: 'on_surface',
       distanceM: 2.33,
+      primaryColor: '#fef3c7',
       thumbnailUrl: makeThumbnail('护眼台灯', '#facc15', '#422006', 'lamp'),
     },
     {
@@ -255,6 +264,7 @@ export function createDemoRoomScan(): RoomScanResult {
       supportSurface: 'floor',
       placement: 'center',
       distanceM: 1.38,
+      primaryColor: '#374151',
       thumbnailUrl: makeThumbnail('人体工学椅', '#64748b', '#0f172a', 'chair'),
     },
     {
@@ -271,7 +281,56 @@ export function createDemoRoomScan(): RoomScanResult {
       supportSurface: 'floor',
       placement: 'against_wall',
       distanceM: 2.06,
+      primaryColor: '#c9a277',
       thumbnailUrl: makeThumbnail('展示书架', '#f59e0b', '#27272a', 'shelf'),
+    },
+    {
+      id: 'obj-window',
+      name: '北墙采光窗',
+      rawLabel: 'window',
+      category: 'window',
+      confidence: 0.94,
+      position: [1.18, 0.92, -1.81],
+      size: [1.56, 1.32, 0.1],
+      rotationY: 0,
+      frameFirstSeen: 6,
+      note: '书桌正上方双扇采光窗',
+      supportSurface: 'wall',
+      placement: 'on_wall',
+      distanceM: 2.15,
+      primaryColor: '#bae6fd',
+    },
+    {
+      id: 'obj-ac',
+      name: '壁挂空调',
+      rawLabel: 'ac',
+      category: 'ac',
+      confidence: 0.92,
+      position: [-2.19, 2.14, -0.75],
+      size: [0.92, 0.3, 0.22],
+      rotationY: Math.PI / 2,
+      frameFirstSeen: 4,
+      note: '西墙上方白色壁挂空调',
+      supportSurface: 'wall',
+      placement: 'on_wall',
+      distanceM: 2.32,
+      primaryColor: '#f8fafc',
+    },
+    {
+      id: 'obj-door',
+      name: '卧室房门',
+      rawLabel: 'door',
+      category: 'door',
+      confidence: 0.93,
+      position: [0.96, 0, 1.81],
+      size: [0.9, 2.08, 0.09],
+      rotationY: Math.PI,
+      frameFirstSeen: 16,
+      note: '南墙东侧实木入室门',
+      supportSurface: 'wall',
+      placement: 'on_wall',
+      distanceM: 2.05,
+      primaryColor: '#d4bca2',
     },
     {
       id: 'obj-wardrobe',
@@ -519,10 +578,12 @@ export function createDemoRoomScan(): RoomScanResult {
   sampleWall('east', depth, 0.072, 0.075, 0.42);
   sampleWall('south', width, 0.072, 0.075, 0.38);
 
+  const byId = (id: string) => objects.find((o) => o.id === id)!;
+
   // 3. Detailed solid-surface RGB furniture point clouds aligned 1:1 with fitted objects
   // Bed: walnut frame + headboard + ivory mattress + slate-blue duvet + 2 fluffy pillows
   {
-    const b = objects[0];
+    const b = byId('obj-bed');
     const [cx, cy, cz] = b.position;
     const [w, h, d] = b.size;
     pushLocalBox(cx, cy, cz, b.rotationY, 0, h * 0.2, 0, w, h * 0.4, d, [0.48, 0.35, 0.24], 0.044, ['front', 'left', 'right']);
@@ -535,7 +596,7 @@ export function createDemoRoomScan(): RoomScanResult {
 
   // Nightstand
   {
-    const n = objects[1];
+    const n = byId('obj-nightstand');
     const [cx, cy, cz] = n.position;
     const [w, h, d] = n.size;
     pushLocalBox(cx, cy, cz, n.rotationY, 0, h / 2, 0, w, h, d, [0.76, 0.56, 0.36], 0.04);
@@ -543,7 +604,7 @@ export function createDemoRoomScan(): RoomScanResult {
 
   // Desk: warm oak top + dark desk mat + steel legs + drawer unit
   {
-    const dk = objects[2];
+    const dk = byId('obj-desk');
     const [cx, cy, cz] = dk.position;
     const [w, h, d] = dk.size;
     pushLocalBox(cx, cy, cz, dk.rotationY, 0, h - 0.025, 0, w, 0.05, d, [0.84, 0.69, 0.49], 0.038);
@@ -555,7 +616,7 @@ export function createDemoRoomScan(): RoomScanResult {
 
   // Monitor: dark bezel + vivid glowing cyan-blue screen + stand
   {
-    const m = objects[3];
+    const m = byId('obj-monitor');
     const [cx, cy, cz] = m.position;
     const [w, h, d] = m.size;
     pushLocalBox(cx, cy, cz, m.rotationY, 0, h * 0.64, 0, w, h * 0.72, 0.04, [0.12, 0.16, 0.24], 0.032, ['top', 'back', 'left', 'right']);
@@ -565,7 +626,7 @@ export function createDemoRoomScan(): RoomScanResult {
 
   // Laptop
   {
-    const lp = objects[4];
+    const lp = byId('obj-laptop');
     const [cx, cy, cz] = lp.position;
     const [w, h, d] = lp.size;
     pushLocalBox(cx, cy, cz, lp.rotationY, 0, 0.015, 0, w, 0.025, d, [0.78, 0.81, 0.86], 0.032, ['top', 'front']);
@@ -574,7 +635,7 @@ export function createDemoRoomScan(): RoomScanResult {
 
   // Lamp
   {
-    const lm = objects[5];
+    const lm = byId('obj-lamp');
     const [cx, cy, cz] = lm.position;
     const [w, h, d] = lm.size;
     pushLocalBox(cx, cy, cz, lm.rotationY, 0, h * 0.25, 0, w * 0.45, h * 0.5, d * 0.45, [0.3, 0.32, 0.36], 0.035, ['front', 'left', 'right']);
@@ -583,7 +644,7 @@ export function createDemoRoomScan(): RoomScanResult {
 
   // Ergonomic Chair
   {
-    const ch = objects[6];
+    const ch = byId('obj-chair');
     const [cx, cy, cz] = ch.position;
     const [w, h, d] = ch.size;
     pushLocalBox(cx, cy, cz, ch.rotationY, 0, h * 0.46, 0, w * 0.86, 0.08, d * 0.86, [0.25, 0.31, 0.4], 0.038);
@@ -595,7 +656,7 @@ export function createDemoRoomScan(): RoomScanResult {
 
   // Bookshelf along East wall with colorful book rows
   {
-    const sh = objects[7];
+    const sh = byId('obj-shelf');
     const [cx, cy, cz] = sh.position;
     const [w, h, d] = sh.size;
     pushLocalBox(cx, cy, cz, sh.rotationY, -w / 2 + 0.025, h / 2, 0, 0.05, h, d, [0.74, 0.56, 0.35], 0.046, ['front', 'left', 'right']);
@@ -621,7 +682,7 @@ export function createDemoRoomScan(): RoomScanResult {
 
   // Double-door Wardrobe along South wall
   {
-    const wd = objects[8];
+    const wd = byId('obj-wardrobe');
     const [cx, cy, cz] = wd.position;
     const [w, h, d] = wd.size;
     pushLocalBox(cx, cy, cz, wd.rotationY, 0, h / 2, 0, w, h, d, [0.9, 0.89, 0.86], 0.05, ['top', 'front', 'left', 'right']);
@@ -630,9 +691,17 @@ export function createDemoRoomScan(): RoomScanResult {
     pushLocalBox(cx, cy, cz, wd.rotationY, 0.09, h * 0.5, d / 2 + 0.025, 0.03, 0.42, 0.03, [0.6, 0.44, 0.29], 0.04, ['front']);
   }
 
+  // Air conditioner high on the west wall
+  {
+    const ac = byId('obj-ac');
+    const [cx, cy, cz] = ac.position;
+    const [w, h, d] = ac.size;
+    pushLocalBox(cx, cy, cz, ac.rotationY, 0, h / 2, 0, w, h, d, [0.95, 0.95, 0.94], 0.035);
+  }
+
   // Potted Plant in Southeast Corner
   {
-    const pl = objects[9];
+    const pl = byId('obj-plant');
     const [cx, cy, cz] = pl.position;
     const [w, h] = pl.size;
     const potH = h * 0.34;
@@ -684,7 +753,7 @@ export function createDemoRoomScan(): RoomScanResult {
     roomType: '卧室 / 书房',
     summary:
       '4.6m × 3.8m × 2.75m 标准卧室，含双人床、原木床头柜、实木书桌与显示器、人体工学椅、展示书架、双门衣柜与落地绿植（点击右上角「实时建图」即可体验真机/模拟3D扫描）',
-    pipelineMode: '示例数据 · 3D体素融合 + 彩色点云 + 建筑级参数化白模',
+    pipelineMode: '示例数据 · 3D体素融合 + 彩色点云 + 参数化 3D 模型',
     pointCloud,
     trajectory,
     structure,

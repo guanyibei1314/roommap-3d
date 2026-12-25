@@ -10,7 +10,7 @@ import type {
   ScanKeyframeSummary,
   ScanSettings,
 } from '../types';
-import { loadModel, modelStatus, runDepth, solveRoomInBackground, solveTargetInBackground } from './inference';
+import { loadModel, modelStatus, runDepth, solveRoomInBackground, scanTargetInBackground } from './inference';
 import { furnitureInFrame, fuseSightings, type RecognizedView } from './objectFusion';
 import { OrientationHistory } from './deviceOrientation';
 import {
@@ -47,8 +47,7 @@ import {
   type DepthFrame,
   type RoomSolution,
 } from './roomSolver';
-import { buildTargetScan, createTargetStructure, toTargetView, type TargetPicture, type TargetScan } from './targetScan';
-import { orbitSpan } from './targetSolver';
+import { createTargetStructure, findTargetByDepth, type TargetPicture, type TargetScan } from './targetScan';
 import {
   buildPlanarDfmMetricDepth,
   cropBoxFromCanvas,
@@ -59,7 +58,8 @@ import {
   toDepthResult,
   toGrayscale,
 } from './visionAI';
-import { isCloudVlmConfigured } from './vlmRequest';
+import { isCloudVlmConfigured, QuotaUsedUpError } from './vlmRequest';
+import { sampleObjectColors } from './objectColor';
 import { VoxelPointCloud } from './voxelCloud';
 
 const DEG = Math.PI / 180;
@@ -146,6 +146,8 @@ interface ViewSlot {
   attempts: number;
   retryAt: number;
   reply: RecognitionReply | null;
+  /** Object scans: what stands in the middle of the picture by its depth. */
+  byDepth?: Sighting;
 }
 
 /** Reusable 2D canvas that is resized on demand. */
@@ -172,7 +174,9 @@ class ScratchCanvas {
 export class LiveRoomMapper {
   private readonly settings: ScanSettings;
   private readonly onUpdate: (update: LiveMapperUpdate) => void;
-  private readonly useCloud: boolean;
+  private useCloud: boolean;
+  /** The cloud allowance ran out during this scan, so the phone recognises the rest itself. */
+  private cloudUsedUp = false;
 
   private sessionId = '';
   /** Bumped on reset and finish so that late replies are ignored. */
@@ -196,7 +200,6 @@ export class LiveRoomMapper {
   private solving = false;
   /** Set in object scans once the target has been measured. */
   private target: TargetScan | null = null;
-  private targetOrbit = 0;
   private targetPictures = 0;
   private framesAtLastSolve = 0;
 
@@ -608,7 +611,10 @@ export class LiveRoomMapper {
     try {
       const reply = await this.askForContents(v);
       if (gen !== this.generation) return;
-      for (const s of reply.sightings) s.thumbnailUrl = cropBoxFromCanvas(v.canvas, s.box);
+      for (const s of reply.sightings) {
+        s.thumbnailUrl = cropBoxFromCanvas(v.canvas, s.box);
+        Object.assign(s, sampleObjectColors(v.canvas, s.box, s.category));
+      }
       v.reply = reply;
       v.state = 'done';
       this.consecutiveFailures = 0;
@@ -620,6 +626,14 @@ export class LiveRoomMapper {
     } catch (err) {
       if (gen !== this.generation) return;
       this.lastError = err instanceof Error ? err.message : '识别请求失败';
+      if (err instanceof QuotaUsedUpError && this.usesModels && !this.isTargetScan) {
+        this.cloudUsedUp = true;
+        this.useCloud = false;
+        this.loadModels();
+        v.state = 'waiting';
+        v.attempts = 0;
+        return;
+      }
       v.state = v.attempts < RECOGNITION_ATTEMPTS ? 'waiting' : 'failed';
       v.retryAt = nowMs() + 3000;
       this.consecutiveFailures++;
@@ -774,18 +788,23 @@ export class LiveRoomMapper {
   }
 
   private targetViews(): TargetPicture[] {
-    const found = this.views.flatMap((v) =>
-      v.reply?.sightings.length
-        ? [{ frameIdx: v.frameIdx, pose: v.pose, aspect: v.aspect, sighting: v.reply.sightings[0], depth: v.aiFrame }]
-        : []
-    );
+    const viewScale = (recallViewScale() ?? UNKNOWN_CAMERA).scale;
+    const recognized = this.views.some((v) => v.reply?.sightings.length);
+    const found = this.views.flatMap((v) => {
+      const { frameIdx, pose, aspect, aiFrame: depth } = v;
+      const sighting = recognized
+        ? v.reply?.sightings[0]
+        : depth && (v.byDepth ??= findTargetByDepth(depth, pose, aspect, viewScale) ?? undefined);
+      return sighting ? [{ frameIdx, pose, aspect, sighting, depth }] : [];
+    });
     return pickEvenIndices(found.length, MAX_TARGET_VIEWS).map((i) => found[i]);
   }
 
   /** Measures the target again whenever another picture of it is ready. */
   private maybeSolveTarget(): void {
     if (!this.isTargetScan || this.solving || this.finishing) return;
-    const ready = this.views.filter((v) => v.reply?.sightings.length && v.depthState !== 'running').length;
+    // Depth and recognition of a view come at different times, and each adds something
+    const ready = this.views.reduce((n, v) => n + (v.aiFrame ? 1 : 0) + (v.reply?.sightings.length ? 100 : 0), 0);
     if (ready === this.targetPictures) return;
     const gen = this.generation;
     this.solving = true;
@@ -802,10 +821,9 @@ export class LiveRoomMapper {
     const pictures = this.targetViews();
     if (pictures.length === 0) return;
     try {
-      const solution = await solveTargetInBackground(pictures.map(toTargetView), recallViewScale() ?? UNKNOWN_CAMERA);
-      if (!solution || session !== this.sessionId) return;
-      this.target = buildTargetScan(pictures, solution);
-      this.targetOrbit = orbitSpan(solution.cameras.map((c) => Math.atan2(c.x, c.z)));
+      const target = await scanTargetInBackground(pictures, recallViewScale() ?? UNKNOWN_CAMERA);
+      if (!target || session !== this.sessionId) return;
+      this.target = target;
       this.structure = this.target.structure;
       this.objects = [this.target.object];
       this.cloudDirty = true;
@@ -909,7 +927,7 @@ export class LiveRoomMapper {
     const depth =
       this.depthEngine() === 'dfm_planar' ? '平面光流DfM' : this.measured ? 'AI深度' : 'AI深度(未能测出尺寸)';
     const cloud = this.settings.vlm.provider === 'builtin' ? '内置云端视觉模型' : '云端 VLM';
-    return this.useCloud && this.replies().length > 0
+    return (this.useCloud || this.cloudUsedUp) && this.replies().length > 0
       ? `实时 ${depth} + 3D体素 + ${cloud}`
       : `实时纯本地 ${depth} + 3D体素建图`;
   }
@@ -1015,7 +1033,9 @@ export class LiveRoomMapper {
         ? this.targetSummary()
         : `实时采集 ${this.acceptedFrames} 帧、融合 ${pointCloud.count.toLocaleString()} 个体素点云，识别出 ${this.objects.length} 件家具和物品。`,
       pipelineMode: this.pipelineLabel(),
-      vlmError: missing
+      vlmError: this.cloudUsedUp
+        ? `${this.lastError}。${modelStatus('detector').state === 'ready' ? '其余画面由手机本机识别，准确度较低' : '其余画面没有识别'}`
+        : missing
         ? describeRecognitionFailure(replies.length, asked, this.lastError ?? '扫描结束时识别结果尚未返回')
         : undefined,
       pointCloud,
@@ -1051,7 +1071,6 @@ export class LiveRoomMapper {
     this.measured = null;
     this.structure = this.isTargetScan ? createTargetStructure() : createDefaultRoomStructure();
     this.target = null;
-    this.targetOrbit = 0;
     this.targetPictures = 0;
     this.solving = false;
     this.framesAtLastSolve = 0;
@@ -1105,6 +1124,7 @@ export class LiveRoomMapper {
   }
 
   private vlmStatus(): LiveMapperStats['vlmStatus'] {
+    if (this.cloudUsedUp) return 'used_up';
     if (this.recognitionInFlight > 0) return 'analyzing';
     if (this.consecutiveFailures > 0) return 'error';
     return this.replies().length > 0 ? 'ready' : 'idle';
@@ -1121,7 +1141,7 @@ export class LiveRoomMapper {
       yawDeg: Math.round((this.yaw / DEG + 360) % 360),
       pitchDeg: Math.round(this.pitch / DEG),
       coveragePct: this.isTargetScan
-        ? Math.min(100, Math.round((this.targetOrbit / (Math.PI * 1.7)) * 100))
+        ? Math.min(100, Math.round(((this.target?.orbit ?? 0) / (Math.PI * 1.7)) * 100))
         : Math.min(100, Math.round((this.visitedBins.size / COVERAGE_BINS) * 100)),
       targetFrame: this.targetFrame(),
       fps: Number(this.fps.toFixed(1)),

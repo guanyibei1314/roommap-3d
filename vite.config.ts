@@ -23,13 +23,13 @@ export default defineConfig({
     },
   },
   esbuild: {
-    minifyIdentifiers: false,
+    minifyIdentifiers: true,
     minifySyntax: true,
     minifyWhitespace: true,
   },
   worker: {
     format: 'es',
-    rollupOptions: { output: { entryFileNames: 'assets/[name].js' } },
+    rollupOptions: { output: { entryFileNames: 'assets/[name]-[hash].js' } },
   },
   build: {
     outDir: 'dist',
@@ -38,9 +38,9 @@ export default defineConfig({
     rollupOptions: {
       external: EXTERNAL_MODULES,
       output: {
-        entryFileNames: 'assets/app.js',
-        chunkFileNames: 'assets/[name].js',
-        assetFileNames: 'assets/[name][extname]',
+        entryFileNames: 'assets/app-[hash].js',
+        chunkFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash][extname]',
         manualChunks(id) {
           if (id.includes('/src/engine/videoExtractor')) return 'video';
           if (id.includes('/src/engine/liveMapper')) return 'live-engine';

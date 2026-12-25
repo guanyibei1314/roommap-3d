@@ -13,6 +13,7 @@ const VALID_CATEGORIES = new Set([
   'bed',
   'desk',
   'table',
+  'nightstand',
   'chair',
   'sofa',
   'wardrobe',
@@ -21,11 +22,17 @@ const VALID_CATEGORIES = new Set([
   'fridge',
   'washer',
   'ac',
+  'appliance',
+  'trash_bin',
+  'luggage',
+  'fan',
   'tv',
   'monitor',
   'laptop',
   'lamp',
   'plant',
+  'door',
+  'window',
   'small_item',
 ]);
 
@@ -37,7 +44,7 @@ const CATEGORY_ALIASES = {
   office_chair: 'chair',
   dining_table: 'table',
   coffee_table: 'table',
-  nightstand: 'table',
+  bedside_table: 'nightstand',
   workstation: 'desk',
   closet: 'wardrobe',
   cupboard: 'cabinet',
@@ -54,6 +61,18 @@ const CATEGORY_ALIASES = {
   dishwasher: 'washer',
   air_conditioner: 'ac',
   air_conditioning: 'ac',
+  microwave: 'appliance',
+  oven: 'appliance',
+  rice_cooker: 'appliance',
+  water_dispenser: 'appliance',
+  air_purifier: 'appliance',
+  printer: 'appliance',
+  trash_can: 'trash_bin',
+  garbage_bin: 'trash_bin',
+  bin: 'trash_bin',
+  suitcase: 'luggage',
+  electric_fan: 'fan',
+  french_window: 'window',
   bookcase: 'shelf',
   bookshelf: 'shelf',
   rack: 'shelf',
@@ -72,6 +91,8 @@ const CATEGORY_ALIASES = {
 };
 
 const VALID_PLACEMENTS = new Set(['against_wall', 'corner', 'center', 'on_surface']);
+/** Parts of a wall rather than things standing in the room. */
+const WALL_OPENINGS = new Set(['door', 'window']);
 
 const PLACEMENT_ALIASES = {
   wall: 'against_wall',
@@ -109,12 +130,10 @@ const PLACEMENT_ALIASES = {
   表面: 'on_surface',
 };
 
-const ON_SURFACE_CATEGORIES = new Set(['monitor', 'laptop', 'lamp', 'small_item']);
+const ON_SURFACE_CATEGORIES = new Set(['monitor', 'laptop', 'lamp', 'appliance', 'small_item']);
 const CENTER_CATEGORIES = new Set(['chair', 'table']);
 
 const EXCLUDED_RAW_CATEGORIES = new Set([
-  'window',
-  'door',
   'wall',
   'floor',
   'ceiling',
@@ -138,10 +157,10 @@ const EXCLUDED_RAW_CATEGORIES = new Set([
 ]);
 
 const EXCLUDED_ARCH_ZH_RE =
-  /(?:窗户|窗帘|纱帘|百叶窗|飘窗|玻璃窗|落地窗|窗台|窗框|门框|门洞|门口|墙壁|墙面|墙体|背景墙|隔墙|护墙板|地板|地面|瓷砖|地砖|天花板|屋顶|房顶|吊顶|踢脚线|装饰画|挂画|壁画|油画|画框|相框|照片墙|海报|挂毯|地毯|地垫|脚垫)/;
-const EXCLUDED_ARCH_ZH_SUFFIX_RE = /^(?:[\s\u4e00-\u9fa5]{0,4})(?:窗|门|墙)$/;
+  /(?:窗帘|纱帘|百叶窗|窗台|柜门|窗框|门框|门洞|门口|墙壁|墙面|墙体|背景墙|隔墙|护墙板|地板|地面|瓷砖|地砖|天花板|屋顶|房顶|吊顶|踢脚线|装饰画|挂画|壁画|油画|画框|相框|照片墙|海报|挂毯|地毯|地垫|脚垫)/;
+const EXCLUDED_ARCH_ZH_SUFFIX_RE = /^(?:[\s\u4e00-\u9fa5]{0,4})墙$/;
 const EXCLUDED_ARCH_EN_RE =
-  /\b(?:windows?|curtains?|drapes?|blinds?|doors?|doorways?|walls?|floors?|flooring|ceilings?|baseboards?|rugs?|carpets?|mats?|paintings?|posters?|artworks?|wall[\s_-]?art|picture[\s_-]?frames?|photo[\s_-]?frames?|framed[\s_-]?art)\b/i;
+  /\b(?:curtains?|drapes?|blinds?|doorways?|walls?|floors?|flooring|ceilings?|baseboards?|rugs?|carpets?|mats?|paintings?|posters?|artworks?|wall[\s_-]?art|picture[\s_-]?frames?|photo[\s_-]?frames?|framed[\s_-]?art)\b/i;
 
 const CATEGORY_DIM_BOUNDS = {
   bed: { w: [1.0, 2.4], d: [1.8, 2.35], h: [0.42, 1.35] },
@@ -155,6 +174,13 @@ const CATEGORY_DIM_BOUNDS = {
   fridge: { w: [0.45, 1.0], d: [0.5, 0.8], h: [0.8, 2.0] },
   washer: { w: [0.45, 0.7], d: [0.45, 0.7], h: [0.7, 1.1] },
   ac: { w: [0.35, 1.2], d: [0.18, 0.5], h: [0.25, 1.9] },
+  nightstand: { w: [0.35, 0.7], d: [0.32, 0.58], h: [0.4, 0.65] },
+  appliance: { w: [0.2, 0.8], d: [0.2, 0.7], h: [0.15, 1.6] },
+  trash_bin: { w: [0.18, 0.5], d: [0.18, 0.5], h: [0.2, 0.8] },
+  luggage: { w: [0.3, 0.65], d: [0.18, 0.4], h: [0.45, 0.9] },
+  fan: { w: [0.2, 0.55], d: [0.2, 0.5], h: [0.3, 1.5] },
+  door: { w: [0.65, 2.6], d: [0.04, 0.2], h: [1.8, 2.5] },
+  window: { w: [0.4, 4.5], d: [0.04, 0.3], h: [0.4, 2.6] },
   tv: { w: [0.8, 1.9], d: [0.12, 0.35], h: [0.5, 1.15] },
   monitor: { w: [0.45, 0.9], d: [0.12, 0.3], h: [0.32, 0.6] },
   laptop: { w: [0.28, 0.45], d: [0.2, 0.32], h: [0.12, 0.3] },
@@ -164,7 +190,6 @@ const CATEGORY_DIM_BOUNDS = {
 };
 
 const FLOOR_LAMP_DIM_BOUNDS = { w: [0.25, 0.55], d: [0.25, 0.55], h: [1.4, 1.85] };
-const NIGHTSTAND_DIM_BOUNDS = { w: [0.35, 0.7], d: [0.32, 0.58], h: [0.4, 0.65] };
 
 function isExcludedArchitecturalItem(name, rawCategory) {
   if (typeof rawCategory === 'string') {
@@ -176,8 +201,7 @@ function isExcludedArchitecturalItem(name, rawCategory) {
   if (EXCLUDED_ARCH_ZH_RE.test(text) || EXCLUDED_ARCH_ZH_SUFFIX_RE.test(text)) return true;
   const enSanitized = text
     .toLowerCase()
-    .replace(/\b(?:floor|wall|table|desk)[\s_-]?lamps?\b/g, '')
-    .replace(/\b(?:double|sliding|two)[\s_-]?door[\s_-]?(?:wardrobe|cabinet|closet)\b/g, '');
+    .replace(/\b(?:floor|wall|table|desk)[\s_-]?lamps?\b/g, '');
   if (EXCLUDED_ARCH_EN_RE.test(enSanitized)) return true;
   return false;
 }
@@ -206,11 +230,17 @@ function normalizeCategory(raw) {
 
 function resolveCategoryWithName(rawCategory, name) {
   const s = String(name || '').trim().toLowerCase();
-  if (isNightstandName(s)) return 'table';
+  if (isNightstandName(s)) return 'nightstand';
   if (isFloorLampName(s) || s.includes('台灯') || s.includes('床头灯')) return 'lamp';
   if (/衣柜|衣橱|高柜|顶天立地/.test(s)) return 'wardrobe';
   if (/冰箱|冰柜|冷柜/.test(s)) return 'fridge';
   if (/洗衣机|烘干机|干衣机|洗碗机/.test(s)) return 'washer';
+  if (/(?:窗|窗户)$/.test(s)) return 'window';
+  if (/门$/.test(s)) return 'door';
+  if (/行李箱|拉杆箱|旅行箱/.test(s)) return 'luggage';
+  if (/垃圾桶|垃圾箱|垃圾篓|纸篓/.test(s)) return 'trash_bin';
+  if (/风扇|电扇|空调扇|循环扇|(?:地|台|塔)扇/.test(s)) return 'fan';
+  if (/微波炉|烤箱|电饭煲|饮水机|净化器|空气炸锅|咖啡机|打印机/.test(s)) return 'appliance';
   if (/空调(?!遥控|被|扇)/.test(s)) return 'ac';
   if (/电视柜|鞋柜|餐边柜|斗柜|斗橱|抽屉柜|边柜|矮柜|地柜|文件柜|酒柜|橱柜|浴室柜/.test(s)) return 'cabinet';
   if (s.includes('书架') || s.includes('书柜') || s.includes('置物架') || s.includes('展示架')) return 'shelf';
@@ -230,6 +260,7 @@ function defaultPlacementForCategory(category, name = '') {
 }
 
 function normalizePlacement(raw, category, name = '') {
+  if (WALL_OPENINGS.has(category)) return 'on_wall';
   const floorLamp = isFloorLampName(name);
   if (typeof raw === 'string') {
     const key = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
@@ -262,7 +293,6 @@ function normalizePlacement(raw, category, name = '') {
 
 function getDimBounds(category, name = '') {
   if (isFloorLampName(name)) return FLOOR_LAMP_DIM_BOUNDS;
-  if (isNightstandName(name)) return NIGHTSTAND_DIM_BOUNDS;
   return CATEGORY_DIM_BOUNDS[category] || { w: [0.12, 3.2], d: [0.12, 3.2], h: [0.12, 3.2] };
 }
 
@@ -420,12 +450,13 @@ export function buildRecognitionPrompt(knownObjects) {
 - 每件实物单独输出一条。两把椅子就输出两条，各自画框。
 - 只输出看得清、能确定的物体，不确定就不要输出。镜子里的倒影、屏幕里的画面不算。
 - 被照片边缘截断的大件家具也要输出，框只画看得见的部分。
-- 不要输出建筑结构和平面装饰：门、窗、墙、地板、天花板、窗帘、地毯、挂画、相框。${knownHint}
+- 房门和窗户也要输出，排在大件家具后面：窗户的框不含窗帘，窗帘完全遮住就不要输出；柜门不算门。
+- 不要输出墙、地板、天花板、窗帘、地毯、挂画、相框。${knownHint}
 
 字段：
 - box_2d：[ymin, xmin, ymax, xmax]，0 到 1000 的整数，紧贴物体边缘。
 - name：具体的中文名，2 到 8 个字，如 双人床、床头柜、电视柜、冰箱、人体工学椅、显示器、落地灯。
-- category：只能是 bed、desk、table、chair、sofa、wardrobe、shelf、cabinet、fridge、washer、ac、tv、monitor、laptop、lamp、plant、small_item。床头柜、茶几、餐桌用 table；书桌、电脑桌用 desk；比人高的衣柜、储物柜用 wardrobe；齐腰高的电视柜、鞋柜、斗柜、餐边柜、文件柜用 cabinet；书架、置物架用 shelf；冰箱用 fridge；洗衣机、烘干机、洗碗机用 washer；空调用 ac，挂机、柜机都算；挂墙或放电视柜上的大屏用 tv，桌上的屏幕用 monitor；放不进前面各类的用 small_item。
+- category：只能是 bed、desk、table、nightstand、chair、sofa、wardrobe、shelf、cabinet、fridge、washer、ac、appliance、trash_bin、luggage、fan、tv、monitor、laptop、lamp、plant、door、window、small_item。茶几、餐桌用 table；床头柜用 nightstand；书桌、电脑桌用 desk；比人高的衣柜、储物柜用 wardrobe；齐腰高的电视柜、鞋柜、斗柜、餐边柜、文件柜用 cabinet；书架、置物架用 shelf；冰箱用 fridge；洗衣机、烘干机、洗碗机用 washer；空调用 ac，挂机、柜机都算；微波炉、烤箱、饮水机、空气净化器用 appliance；行李箱用 luggage；挂墙或放电视柜上的大屏用 tv，桌上的屏幕用 monitor；放不进前面各类的用 small_item。
 - confidence：把握程度，0 到 1。
 - distanceM：离相机多少米。
 - placement：against_wall、corner、center、on_surface（放在桌面或柜面上）。
@@ -638,7 +669,7 @@ export function buildTargetPrompt(knownObjects) {
   const [target] = Array.isArray(knownObjects) ? knownObjects : [];
   const task = target
     ? `用户正在绕着「${target}」拍摄。找出这张照片里的「${target}」；如果照片里没有它，objects 输出空数组。`
-    : '用户正在对准一个目标拍摄，目标可能是车、雕塑、长椅、设备、棚子、房子或楼房。找出这张照片里被对准的那一个目标，通常在画面中央。';
+    : '用户正在对准一个目标拍摄，目标可能是汽车、电动车、自行车、雕塑、长椅、设备、棚子、房子或楼房。找出这张照片里被对准的那一个目标，通常在画面中央。';
 
   return `${task}
 
@@ -647,9 +678,9 @@ export function buildTargetPrompt(knownObjects) {
 字段：
 - box_2d：[ymin, xmin, ymax, xmax]，0 到 1000 的整数，框住目标的全部可见部分，下边缘贴着它接触地面的位置。
 - name：具体的中文名，2 到 8 个字，如 白色轿车、石狮子、木长椅、三层居民楼。
-- category：只能是 building、vehicle、tree、object。房屋、楼房、亭子、棚子用 building；汽车、摩托车、自行车用 vehicle；树用 tree；其他用 object。
+- category：只能是 building、vehicle、tree、object。房屋、楼房、亭子、棚子用 building；汽车、电动车、摩托车、自行车用 vehicle；树用 tree；其他用 object。
 - confidence：把握程度，0 到 1。
-- estWidthM：这个目标最长的水平边实际有多长（米），按同类物体的常见尺寸判断。
+- estWidthM：这个目标最长的水平边实际有多长（米），按同类物体的常见尺寸判断，如两轮电动车约 1.8，轿车约 4.6。
 - estHeightM：这个目标实际有多高（米）；楼房按层数乘以 3 米估计。
 
 summary 用一句话描述目标。只输出 JSON：

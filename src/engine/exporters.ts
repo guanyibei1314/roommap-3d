@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import type { RoomScanResult } from '../types';
 
 function triggerDownload(blob: Blob, filename: string) {
@@ -46,16 +45,17 @@ export function exportPointCloudPLY(scan: RoomScanResult) {
 }
 
 /**
- * Exports the fitted parametric 3D room (floor, walls, furniture white-models) as binary GLB.
+ * Exports the fitted 3D room (floor, walls, colored furniture models) as binary GLB.
+ * Lazily imports GLTFExporter only on demand to keep initial page load fast.
  */
 export async function exportFittedRoomGLB(scan: RoomScanResult): Promise<void> {
+  const { GLTFExporter } = await import('three/examples/jsm/exporters/GLTFExporter.js');
   const scene = new THREE.Scene();
   scene.name = scan.title;
 
   const { width, depth, walls } = scan.structure;
-  const floorMat = new THREE.MeshStandardMaterial({ color: 0xe5e7eb, roughness: 0.9 });
-  const wallMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.85 });
-  const furnitureMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.65 });
+  const floorMat = new THREE.MeshStandardMaterial({ color: 0xe5e0d8, roughness: 0.9 });
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0xf4f6f9, roughness: 0.85 });
 
   const floor = new THREE.Mesh(new THREE.BoxGeometry(width, 0.04, depth), floorMat);
   floor.name = 'Floor';
@@ -75,7 +75,11 @@ export async function exportFittedRoomGLB(scan: RoomScanResult): Promise<void> {
 
   for (const obj of scan.objects) {
     const [sx, sy, sz] = obj.size;
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), furnitureMat);
+    const mat = new THREE.MeshStandardMaterial({
+      color: obj.primaryColor || 0xfaf9f5,
+      roughness: 0.68,
+    });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
     mesh.name = obj.name;
     mesh.position.set(obj.position[0], obj.position[1] + sy / 2, obj.position[2]);
     mesh.rotation.y = obj.rotationY;
@@ -100,7 +104,7 @@ export function exportRoomJSON(scan: RoomScanResult) {
       colors: Array.from(scan.pointCloud.colors).map((v) => Number(v.toFixed(3))),
       frameIndices: Array.from(scan.pointCloud.frameIndices),
     },
-    keyframes: [], // keep JSON compact
+    keyframes: [],
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   triggerDownload(blob, `${scan.id}-roommap.json`);

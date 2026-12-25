@@ -17,6 +17,8 @@ import {
 import type { ResizableScan } from './roomSize';
 import { computeDepthEdgeMask } from './visionAI';
 
+/** Distance of the middle of a door or window from the wall's centre line. */
+const OPENING_INSET = 0.085;
 const WALL_INSET = 0.11; // 0.07m wall half-thickness + 0.04m interior gap
 
 function clamp(v: number, min: number, max: number): number {
@@ -95,6 +97,13 @@ export const DEFAULT_DIMS: Record<ObjectCategory, [number, number, number]> = {
   lamp: [0.22, 0.42, 0.22],
   plant: [0.42, 0.85, 0.42],
   small_item: [0.26, 0.24, 0.24],
+  nightstand: [0.48, 0.52, 0.44],
+  appliance: [0.34, 0.52, 0.32],
+  trash_bin: [0.26, 0.36, 0.26],
+  luggage: [0.44, 0.66, 0.28],
+  fan: [0.38, 1.15, 0.38],
+  door: [0.9, 2.08, 0.09],
+  window: [1.45, 1.28, 0.1],
   building: [10, 6, 8],
   vehicle: [4.5, 1.5, 1.8],
   object: [1, 1, 1],
@@ -105,7 +114,12 @@ const SIZE_VARIETY: Partial<Record<ObjectCategory, { width: number; height: numb
   table: { width: 2.4, height: 1.3 },
   cabinet: { width: 2, height: 1.9 },
   plant: { width: 2, height: 2 },
-  // Anything from a mug to a suitcase or a fan
+  // From a rice cooker to a water dispenser
+  appliance: { width: 2, height: 3 },
+  trash_bin: { width: 1.6, height: 1.9 },
+  door: { width: 2.8, height: 1.15 },
+  window: { width: 3, height: 2 },
+  // Anything from a mug to a stroller
   small_item: { width: 2.4, height: 4 },
 };
 
@@ -131,6 +145,7 @@ export function isStandingAirConditioner(name: string): boolean {
 const WALL_BACKED_CATS = new Set<ObjectCategory>([
   'bed',
   'desk',
+  'nightstand',
   'wardrobe',
   'shelf',
   'cabinet',
@@ -143,8 +158,8 @@ const WALL_BACKED_CATS = new Set<ObjectCategory>([
 
 // Hard filter blocking architectural / wall-mounted / floor-covering items from spawning as 3D boxes
 const ARCH_IGNORE_RE =
-  /窗户|窗帘|百叶窗|纱窗|玻璃窗|窗台|墙面|墙壁|白墙|天花板|吊顶|顶棚|地板|木地板|地砖|装饰画|挂画|壁画|油画|画框|相框|海报|地毯|踢脚线|window|curtain|blinds|wall|floor|ceiling|painting|poster|artwork|picture frame|rug|carpet/i;
-const ARCH_DOOR_OR_SHORT_RE = /^(?:木门|房门|入户门|推拉门|玻璃门|卧室门|门|窗|墙|door|frame)$/i;
+  /窗帘|百叶窗|纱窗|窗台|墙面|墙壁|白墙|天花板|吊顶|顶棚|地板|木地板|地砖|装饰画|挂画|壁画|油画|画框|相框|海报|地毯|踢脚线|curtain|blinds|wall|floor|ceiling|painting|poster|artwork|picture frame|rug|carpet/i;
+const ARCH_SHORT_RE = /^(?:柜门|墙|frame)$/i;
 
 export function isIgnoredArchitecturalFeature(name: string, rawLabel?: string): boolean {
   const n = (name || '').trim();
@@ -152,8 +167,8 @@ export function isIgnoredArchitecturalFeature(name: string, rawLabel?: string): 
   if (!n && !r) return true;
   // Never block cabinets/wardrobes like "双门衣柜"
   const isCabinet = /柜/.test(n);
-  if (!isCabinet && (ARCH_IGNORE_RE.test(n) || ARCH_DOOR_OR_SHORT_RE.test(n))) return true;
-  if (!isCabinet && r && (ARCH_IGNORE_RE.test(r) || ARCH_DOOR_OR_SHORT_RE.test(r))) return true;
+  if (!isCabinet && (ARCH_IGNORE_RE.test(n) || ARCH_SHORT_RE.test(n))) return true;
+  if (!isCabinet && r && (ARCH_IGNORE_RE.test(r) || ARCH_SHORT_RE.test(r))) return true;
   return false;
 }
 
@@ -162,7 +177,12 @@ export function isValidObjectCategory(val: unknown): val is ObjectCategory {
 }
 
 export function isValidPlacement(val: unknown): val is ObjectPlacement {
-  return val === 'against_wall' || val === 'corner' || val === 'center' || val === 'on_surface';
+  return val === 'against_wall' || val === 'corner' || val === 'center' || val === 'on_surface' || val === 'on_wall';
+}
+
+/** Doors and windows are part of a wall; nothing stands in the room there. */
+export function isWallOpening(category: ObjectCategory): boolean {
+  return category === 'door' || category === 'window';
 }
 
 export function isTabletopCategory(cat: ObjectCategory): boolean {
@@ -176,7 +196,7 @@ export function isTabletopCategory(cat: ObjectCategory): boolean {
 export function normalizeObjectCategoryAndSize(obj: FittedObject3D): FittedObject3D {
   const name = obj.name || '';
   if (/床头柜/.test(name)) {
-    obj.category = 'table';
+    obj.category = 'nightstand';
     obj.supportSurface = 'floor';
     obj.placement = obj.placement || 'against_wall';
     obj.size = [
@@ -206,6 +226,18 @@ export function normalizeObjectCategoryAndSize(obj: FittedObject3D): FittedObjec
       Number(clamp(obj.size[0], 0.18, 0.3).toFixed(2)),
       Number(clamp(obj.size[1], 0.32, 0.5).toFixed(2)),
       Number(clamp(obj.size[2], 0.18, 0.3).toFixed(2)),
+    ];
+    return obj;
+  }
+
+  if (isWallOpening(obj.category)) {
+    const isDoor = obj.category === 'door';
+    obj.supportSurface = 'wall';
+    obj.placement = 'on_wall';
+    obj.size = [
+      Number(clamp(obj.size[0], isDoor ? 0.7 : 0.4, isDoor ? 2.5 : 4.4).toFixed(2)),
+      Number(clamp(obj.size[1], isDoor ? 1.9 : 0.4, isDoor ? 2.4 : 2.6).toFixed(2)),
+      DEFAULT_DIMS[obj.category][2],
     ];
     return obj;
   }
@@ -480,7 +512,11 @@ function spreadAlong(centres: number[], widths: number[], total: number): number
 
 export function snapTabletopObjects(objects: FittedObject3D[]): void {
   const surfaces = objects.filter(
-    (o) => o.category === 'desk' || o.category === 'table' || (o.category === 'cabinet' && o.size[1] < 1.3)
+    (o) =>
+      o.category === 'desk' ||
+      o.category === 'table' ||
+      o.category === 'nightstand' ||
+      (o.category === 'cabinet' && o.size[1] < 1.3)
   );
   if (surfaces.length === 0) return;
 
@@ -558,6 +594,21 @@ export function snapTabletopObjects(objects: FittedObject3D[]): void {
   }
 }
 
+/** Sets a door or window into the wall it faces away from. */
+function mountOpening(obj: FittedObject3D, { width, depth, height }: RoomStructure): void {
+  const [nx, nz] = [Math.sin(obj.rotationY), Math.cos(obj.rotationY)];
+  const onNorthSouth = Math.abs(nz) >= Math.abs(nx);
+  const [length, reach] = onNorthSouth ? [width, depth / 2] : [depth, width / 2];
+  const [along, across] = onNorthSouth ? [0, 2] : [2, 0];
+  obj.size[0] = Number(Math.min(obj.size[0], length - 0.3).toFixed(2));
+  obj.size[1] = Number(Math.min(obj.size[1], height - 0.1).toFixed(2));
+  const limit = (length - obj.size[0]) / 2 - 0.1;
+  obj.position[along] = Number(clamp(obj.position[along], -limit, limit).toFixed(2));
+  obj.position[across] = Number((-Math.sign(onNorthSouth ? nz : nx) * (reach - OPENING_INSET)).toFixed(3));
+  obj.position[1] =
+    obj.category === 'door' ? 0 : Number(clamp(obj.position[1], 0, height - obj.size[1] - 0.05).toFixed(2));
+}
+
 /**
  * Intelligent spatial layout solver with strict inner-wall clamping (`WALL_INSET = 0.11m`),
  * inward-facing wall snapping, 10-pass 2D AABB collision separation, chair tucking, and tabletop spreading.
@@ -574,13 +625,15 @@ export function refineRoomLayout(
   for (const obj of objects) {
     normalizeObjectCategoryAndSize(obj);
     if (obj.supportSurface === 'tabletop') continue;
+    if (isWallOpening(obj.category)) {
+      mountOpening(obj, structure);
+      continue;
+    }
 
-    const isNightstand = obj.category === 'table' && /床头|边柜|斗柜/.test(obj.name);
     const prefersWall =
       WALL_BACKED_CATS.has(obj.category) ||
       obj.placement === 'against_wall' ||
-      obj.placement === 'corner' ||
-      isNightstand;
+      obj.placement === 'corner';
 
     if (!prefersWall) {
       obj.position[1] = 0;

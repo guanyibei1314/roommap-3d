@@ -24,3 +24,6 @@ export const CROSS_ORIGIN_ISOLATION_HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'credentialless',
 };
+
+/** Files the build names after their content, so they never change. */
+export const HASHED_FILE_RE = /^\/assets\/[^/]+-[\w-]{8}\.(?:js|css)$/;

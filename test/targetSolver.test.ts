@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { resizeScan } from '../src/engine/roomFitter';
-import { buildTargetScan, type TargetPicture } from '../src/engine/targetScan';
-import { solveTarget, type TargetView } from '../src/engine/targetSolver';
+import { findTargetByDepth, scanTarget, type TargetPicture } from '../src/engine/targetScan';
+import { rayAngles, solveTarget, type TargetView } from '../src/engine/targetSolver';
 
 interface Thing {
   w: number;
@@ -107,7 +107,7 @@ function toPictures(views: TargetView[]): TargetPicture[] {
 
 test('the points of a tall building are neither dropped nor flattened', () => {
   const views = photograph({ w: 20, d: 12, h: 18, rot: 0 }, around(4), 45, { aim: 0.4 });
-  const scan = buildTargetScan(toPictures(views), solveTarget(views, known)!);
+  const scan = scanTarget(toPictures(views), known)!;
   const heights = [...scan.pointCloud.positions].filter((_, i) => i % 3 === 1);
   expect(Math.max(...heights)).toBeGreaterThan(scan.structure.height * 0.85);
   expect(heights.filter((y) => y > 6.5).length).toBeGreaterThan(200);
@@ -115,7 +115,7 @@ test('the points of a tall building are neither dropped nor flattened', () => {
 
 test('the finished scan has the size of the target, and calibrating it scales everything', () => {
   const views = photograph({ w: 4, d: 3, h: 2.5, rot: 0.3 }, around(6), 8);
-  const scan = buildTargetScan(toPictures(views), solveTarget(views, known)!);
+  const scan = scanTarget(toPictures(views), known)!;
   expect(scan.structure).toMatchObject({ kind: 'object', walls: [], sizeSource: 'depth' });
   expect(scan.object).toMatchObject({ name: '木屋', category: 'building', position: [0, 0, 0] });
   expect(scan.pointCloud.count).toBeGreaterThan(500);
@@ -127,4 +127,62 @@ test('the finished scan has the size of the target, and calibrating it scales ev
   expect(doubled.structure.kind).toBe('object');
   expect(doubled.structure.walls).toEqual([]);
   expect(doubled.objects[0].size[1]).toBeCloseTo(height * 2, 1);
+});
+
+/** Depth pictures of flat ground with a thin upright plate on it, like a bicycle seen from the side. */
+function photographPlate(yaw: number, distance: number): TargetPicture {
+  const [w, h, camY, pitch] = [108, 144, 1.35, -0.3];
+  const pose = { frameIndex: 0, timestamp: 0, position: [0, camY, 0] as [number, number, number], yaw, pitch, fovDeg: 66 };
+  const inverseDepth = new Float32Array(w * h);
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const [us, vs]: number[][] = [[], []];
+  for (let k = 0; k < w * h; k++) {
+    const [u, v] = [((k % w) + 0.5) / w, (Math.floor(k / w) + 0.5) / h];
+    const ray = rayAngles(u, v, pose, 0.75);
+    const across = Math.cos(ray.azimuth - yaw);
+    const x = Math.tan(ray.azimuth - yaw) * distance;
+    const y = camY + (Math.tan(ray.elevation) * distance) / across;
+    // Two legs and a beam: most of its outline is see-through
+    const hit = Math.abs(x) < 0.9 && y > 0 && y < 1.1 && (y > 0.7 || Math.abs(x) > 0.6);
+    const ground = ray.elevation < -0.02 ? (camY / Math.tan(-ray.elevation)) * across : 20;
+    // The network's distances are too short, and more so farther away
+    const seen = Math.min(20, hit ? distance : ground);
+    inverseDepth[k] = 1 / (seen * (0.75 - 0.01 * seen));
+    if (hit) {
+      us.push(u);
+      vs.push(v);
+      rgba[k * 4] = 255;
+    }
+  }
+  const [x, y] = [Math.min(...us), Math.min(...vs)];
+  const box = { x, y, w: Math.max(...us) - x, h: Math.max(...vs) - y };
+  return {
+    frameIdx: 0,
+    pose,
+    aspect: 0.75,
+    sighting: { name: '电动车', category: 'vehicle', rawLabel: 'vlm', confidence: 0.9, box, typical: { width: 1.8, height: 1.1 } },
+    depth: { pose, aspect: 0.75, inverseDepth, rgba, width: w, height: h },
+  };
+}
+
+test('the ground and background seen through a thin target do not become part of it', () => {
+  const { pointCloud } = scanTarget([photographPlate(0, 3)], known)!;
+  let [target, wrong] = [0, 0];
+  for (let i = 0; i < pointCloud.count; i++) {
+    if (pointCloud.positions[i * 3 + 1] < 0.12) continue;
+    if (pointCloud.colors[i * 3] > 0.5) target++;
+    else wrong++;
+  }
+  expect(target).toBeGreaterThan(300);
+  expect(wrong).toBeLessThan(target * 0.05);
+});
+
+test('without recognition the target is found by its depth', () => {
+  const picture = photographPlate(0, 3);
+  const { box } = findTargetByDepth(picture.depth!, picture.pose, picture.aspect, 1)!;
+  const wanted = picture.sighting.box;
+  for (const side of ['x', 'y', 'w', 'h'] as const) expect(Math.abs(box[side] - wanted[side])).toBeLessThan(0.05);
+
+  const empty = { ...picture.depth!, inverseDepth: picture.depth!.inverseDepth.map(() => 0.2) };
+  expect(findTargetByDepth(empty, picture.pose, picture.aspect, 1)).toBeNull();
 });

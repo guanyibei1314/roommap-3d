@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   Box,
   Camera,
@@ -20,16 +20,28 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { DualViewport3D, type PointColorMode, type ViewLayoutMode } from './components/DualViewport3D';
-import { LiveScanView } from './components/LiveScanView';
+import {
+  DualViewport3D,
+  type ModelRenderMode,
+  type PointColorMode,
+  type ViewLayoutMode,
+} from './components/DualViewport3D';
 import { RoomSizeEditor } from './components/RoomSizeEditor';
-import { ScanModal } from './components/ScanModal';
-import { VlmSettingsModal } from './components/VlmSettingsModal';
 import { createDemoRoomScan } from './engine/demoRoom';
 import { exportFittedRoomGLB, exportPointCloudPLY, exportRoomJSON } from './engine/exporters';
 import { resizeScan } from './engine/roomFitter';
 import { deleteSavedScan, listSavedScans, saveScanToLocal } from './engine/storage';
 import type { RoomScanResult, ScanSettings } from './types';
+
+const LiveScanView = lazy(() =>
+  import('./components/LiveScanView').then((m) => ({ default: m.LiveScanView }))
+);
+const ScanModal = lazy(() =>
+  import('./components/ScanModal').then((m) => ({ default: m.ScanModal }))
+);
+const VlmSettingsModal = lazy(() =>
+  import('./components/VlmSettingsModal').then((m) => ({ default: m.VlmSettingsModal }))
+);
 
 const SETTINGS_KEY = 'roommap3d_settings_v2';
 
@@ -73,6 +85,7 @@ export function App() {
 
   const [layoutMode, setLayoutMode] = useState<ViewLayoutMode>('split');
   const [pointColorMode, setPointColorMode] = useState<PointColorMode>('rgb');
+  const [modelRenderMode, setModelRenderMode] = useState<ModelRenderMode>('realistic');
   const [syncCameras, setSyncCameras] = useState(true);
   const [showThumbnails, setShowThumbnails] = useState(true);
   const [measureMode, setMeasureMode] = useState(false);
@@ -230,10 +243,10 @@ export function App() {
           <button
             className={layoutMode === 'whitemodel' ? 'active' : ''}
             onClick={() => setLayoutMode('whitemodel')}
-            title="拟合白模"
+            title="仅 3D 模型"
           >
             <Layers size={15} />
-            <span>白模</span>
+            <span>模型</span>
           </button>
         </div>
 
@@ -275,6 +288,7 @@ export function App() {
             scan={activeScan}
             layoutMode={layoutMode}
             pointColorMode={pointColorMode}
+            modelRenderMode={modelRenderMode}
             syncCameras={syncCameras}
             showThumbnails={showThumbnails}
             replayFrame={replayFrame}
@@ -312,6 +326,25 @@ export function App() {
             </div>
 
             <div className="dock-divider" />
+
+            <button
+              className={`dock-btn ${modelRenderMode !== 'clay' ? 'active' : ''}`}
+              onClick={() =>
+                setModelRenderMode((m) =>
+                  m === 'realistic' ? 'hybrid' : m === 'hybrid' ? 'clay' : 'realistic'
+                )
+              }
+              title="切换 3D 房间渲染模式（实景材质 / 虚实融合 / 建筑白模）"
+            >
+              <Layers size={15} />
+              <span className="hide-xs">
+                {modelRenderMode === 'realistic'
+                  ? '实景材质'
+                  : modelRenderMode === 'hybrid'
+                    ? '虚实融合'
+                    : '建筑白模'}
+              </span>
+            </button>
 
             <button
               className={`dock-btn ${syncCameras ? 'active' : ''}`}
@@ -378,7 +411,7 @@ export function App() {
             <Search size={15} />
             <input
               type="text"
-              placeholder="找东西：搜显示器、床、椅子、衣柜..."
+              placeholder="找东西：搜显示器、床、空调、窗户、衣柜..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -418,7 +451,16 @@ export function App() {
                         />
                       ) : (
                         <div className="obj-name-row">
-                          <strong>{obj.name}</strong>
+                          <span className="obj-name-wrap">
+                            {obj.primaryColor && (
+                              <span
+                                className="color-dot"
+                                style={{ background: obj.primaryColor }}
+                                title={`实测主色 ${obj.primaryColor}`}
+                              />
+                            )}
+                            <strong>{obj.name}</strong>
+                          </span>
                           <button
                             className="tiny-icon"
                             title="重命名物体"
@@ -434,8 +476,8 @@ export function App() {
                       )}
                       <div className="obj-meta">
                         <span>
-                          {typeof (obj as { distanceM?: number }).distanceM === 'number'
-                            ? `距离 ${(obj as { distanceM?: number }).distanceM!.toFixed(1)}m · (${obj.position[0]}, ${obj.position[2]})`
+                          {typeof obj.distanceM === 'number'
+                            ? `距离 ${obj.distanceM.toFixed(1)}m · ${Math.round(obj.confidence * 100)}%`
                             : `坐标 (${obj.position[0]}m, ${obj.position[2]}m)`}
                         </span>
                         <span>
@@ -503,36 +545,44 @@ export function App() {
         </aside>
       </main>
 
-      <LiveScanView
-        open={liveScanOpen}
-        onClose={() => setLiveScanOpen(false)}
-        settings={settings}
-        onUpdateSettings={updateSettings}
-        onComplete={handleScanComplete}
-        onSwitchToUpload={() => {
-          setLiveScanOpen(false);
-          setScanModalOpen(true);
-        }}
-      />
+      <Suspense fallback={null}>
+        {liveScanOpen && (
+          <LiveScanView
+            open={liveScanOpen}
+            onClose={() => setLiveScanOpen(false)}
+            settings={settings}
+            onUpdateSettings={updateSettings}
+            onComplete={handleScanComplete}
+            onSwitchToUpload={() => {
+              setLiveScanOpen(false);
+              setScanModalOpen(true);
+            }}
+          />
+        )}
 
-      <ScanModal
-        open={scanModalOpen}
-        onClose={() => setScanModalOpen(false)}
-        settings={settings}
-        onUpdateSettings={updateSettings}
-        onScanComplete={handleScanComplete}
-        onSwitchToLive={() => {
-          setScanModalOpen(false);
-          setLiveScanOpen(true);
-        }}
-      />
+        {scanModalOpen && (
+          <ScanModal
+            open={scanModalOpen}
+            onClose={() => setScanModalOpen(false)}
+            settings={settings}
+            onUpdateSettings={updateSettings}
+            onScanComplete={handleScanComplete}
+            onSwitchToLive={() => {
+              setScanModalOpen(false);
+              setLiveScanOpen(true);
+            }}
+          />
+        )}
 
-      <VlmSettingsModal
-        open={settingsModalOpen}
-        onClose={() => setSettingsModalOpen(false)}
-        settings={settings}
-        onChange={updateSettings}
-      />
+        {settingsModalOpen && (
+          <VlmSettingsModal
+            open={settingsModalOpen}
+            onClose={() => setSettingsModalOpen(false)}
+            settings={settings}
+            onChange={updateSettings}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import type { DepthFrame, RoomSolution, ViewScaleHint } from './roomSolver';
-import type { TargetSolution, TargetView } from './targetSolver';
+import type { TargetPicture, TargetScan } from './targetScan';
 
 export interface ImagePayload {
   /** RGBA, row-major. */
@@ -33,7 +33,7 @@ export interface InferenceTasks {
   load: { request: { kind: ModelKind; hosts: string[] }; response: null };
   depth: { request: { image: ImagePayload }; response: DepthOutput };
   detect: { request: { image: ImagePayload; threshold: number }; response: RawDetection[] };
-  solveTarget: { request: { views: TargetView[]; camera: ViewScaleHint }; response: TargetSolution | null };
+  scanTarget: { request: { pictures: TargetPicture[]; camera: ViewScaleHint }; response: TargetScan | null };
   solve: { request: { frames: DepthFrame[]; camera?: ViewScaleHint }; response: RoomSolution | null };
 }
 

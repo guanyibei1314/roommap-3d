@@ -2,19 +2,26 @@ export type ObjectCategory =
   | 'bed'
   | 'desk'
   | 'table'
+  | 'nightstand'
   | 'chair'
   | 'sofa'
   | 'wardrobe'
-  | 'shelf'
   | 'cabinet'
-  | 'fridge'
-  | 'washer'
-  | 'ac'
+  | 'shelf'
   | 'tv'
   | 'monitor'
   | 'laptop'
   | 'lamp'
   | 'plant'
+  | 'ac'
+  | 'fridge'
+  | 'washer'
+  | 'appliance'
+  | 'trash_bin'
+  | 'luggage'
+  | 'fan'
+  | 'door'
+  | 'window'
   | 'small_item'
   // Outdoor scans of a single thing
   | 'building'
@@ -36,6 +43,8 @@ export interface Detection2D {
   score: number;
   box: BoundingBox2D;
   cropDataUrl?: string;
+  primaryColor?: string;
+  accentColor?: string;
 }
 
 export interface CameraPose {
@@ -91,7 +100,7 @@ export interface RoomStructure {
   depthObserved?: boolean;
 }
 
-export type ObjectPlacement = 'against_wall' | 'corner' | 'center' | 'on_surface';
+export type ObjectPlacement = 'against_wall' | 'corner' | 'center' | 'on_surface' | 'on_wall';
 
 export interface FittedObject3D {
   id: string;
@@ -108,6 +117,8 @@ export interface FittedObject3D {
   supportSurface: 'floor' | 'tabletop' | 'wall';
   placement?: ObjectPlacement;
   distanceM?: number;
+  primaryColor?: string; // sampled real dominant surface hex color e.g. "#8b6946"
+  accentColor?: string; // sampled secondary surface hex color
 }
 
 export interface ScanKeyframeSummary {
@@ -181,7 +192,8 @@ export interface LiveMapperStats {
   pointCount: number;
   objectCount: number;
   vlmCalls: number;
-  vlmStatus: 'idle' | 'analyzing' | 'ready' | 'error';
+  /** `used_up`: no cloud allowance left today, objects are recognised on the phone. */
+  vlmStatus: 'idle' | 'analyzing' | 'ready' | 'error' | 'used_up';
   vlmLastError?: string;
   yawDeg: number;
   pitchDeg: number;
@@ -203,4 +215,3 @@ export interface LiveMapperUpdate {
   stats: LiveMapperStats;
   overlays: LiveVlmOverlayItem[];
 }
-
