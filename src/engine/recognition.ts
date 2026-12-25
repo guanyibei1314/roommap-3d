@@ -2,8 +2,8 @@ import type { BoundingBox2D, ObjectCategory, ObjectPlacement, VlmConfig } from '
 import { isIgnoredArchitecturalFeature, isValidObjectCategory, parseVlmRoomHint, parseVlmSpatialHints } from './roomFitter';
 import { requestVlm } from './vlmRequest';
 
-/** Long side of the pictures sent for recognition. */
-export const RECOGNITION_IMAGE_SIZE = 768;
+/** Long side of the pictures sent for recognition. The model finds less in smaller ones. */
+export const RECOGNITION_IMAGE_SIZE = 1280;
 
 /** One object seen in one picture. */
 export interface Sighting {

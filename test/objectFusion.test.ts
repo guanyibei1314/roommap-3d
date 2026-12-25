@@ -2,9 +2,9 @@ import { describe, expect, test } from 'bun:test';
 import { dominantColors } from '../src/engine/objectColor';
 import { furnitureInFrame, fuseSightings, type RecognizedView } from '../src/engine/objectFusion';
 import type { Sighting } from '../src/engine/recognition';
-import { createDefaultRoomStructure } from '../src/engine/roomFitter';
+import { createDefaultRoomStructure, DEFAULT_DIMS, refineRoomLayout } from '../src/engine/roomFitter';
 import { ASSUMED_ROOM } from '../src/engine/roomSolver';
-import type { ObjectCategory } from '../src/types';
+import type { FittedObject3D, ObjectCategory } from '../src/types';
 
 const DEG = Math.PI / 180;
 const ASPECT = 0.75;
@@ -143,4 +143,56 @@ test('furniture areas follow the camera from one frame to another', () => {
   // Turning left moves the scene to the right
   expect(furnitureInFrame(view(30, []), [source])[0].x).toBeGreaterThan(0.4);
   expect(furnitureInFrame(view(200, []), [source])).toEqual([]);
+});
+
+describe('room layout', () => {
+  const piece = (name: string, category: ObjectCategory, x: number, z: number, rest: Partial<FittedObject3D> = {}) =>
+    ({
+      id: name,
+      name,
+      category,
+      confidence: 0.9,
+      position: [x, 0, z],
+      size: [...DEFAULT_DIMS[category]],
+      rotationY: 0,
+      supportSurface: 'floor',
+      frameFirstSeen: 0,
+      ...rest,
+    }) as FittedObject3D;
+  /** How far two footprints reach into each other [m]. */
+  const overlap = (a: FittedObject3D, b: FittedObject3D) => {
+    const half = (o: FittedObject3D) => {
+      const [c, s] = [Math.abs(Math.cos(o.rotationY)), Math.abs(Math.sin(o.rotationY))];
+      return [(o.size[0] * c + o.size[2] * s) / 2, 0, (o.size[0] * s + o.size[2] * c) / 2];
+    };
+    return Math.max(0, Math.min(...[0, 2].map((k) => half(a)[k] + half(b)[k] - Math.abs(a.position[k] - b.position[k]))));
+  };
+
+  test('a bed, desk and chair measured in the same place end up side by side', () => {
+    for (const [width, depth] of [[4.2, 3.6], [3, 3], [2.8, 3.4]]) {
+      const [bed, desk, chair, wardrobe] = refineRoomLayout(
+        [
+          piece('双人床', 'bed', -0.6, -0.4),
+          piece('书桌', 'desk', 0.2, -0.9),
+          piece('办公椅', 'chair', 0.1, -0.3),
+          piece('衣柜', 'wardrobe', -1, 0.6),
+        ],
+        createDefaultRoomStructure(width, depth, 2.7)
+      );
+      for (const [a, b] of [[bed, desk], [bed, chair], [bed, wardrobe], [desk, wardrobe], [chair, wardrobe]]) {
+        expect(overlap(a, b)).toBeLessThan(0.01);
+      }
+      // A chair may reach under its desk, but not stand inside it
+      expect(overlap(chair, desk)).toBeLessThan(0.45);
+    }
+  });
+
+  test('furniture with enough space stays where it was measured', () => {
+    const [table, plant] = refineRoomLayout(
+      [piece('茶几', 'table', 0.3, 0.2), piece('绿植', 'plant', 1.2, -0.6)],
+      createDefaultRoomStructure(5, 4, 2.7)
+    );
+    expect(table.position).toEqual([0.3, 0, 0.2]);
+    expect(plant.position).toEqual([1.2, 0, -0.6]);
+  });
 });

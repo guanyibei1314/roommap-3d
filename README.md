@@ -37,12 +37,12 @@
 - **清晰的 3D 体素融合点云**：
   - 端侧后台自动加载 **Depth Anything V2 Small Metric Indoor (q8)** 估计深度。离线/弱网环境回退至平面几何光流 DfM，此模式只能把画面贴到默认尺寸的房间上，**不能测量尺寸**。
   - 深度梯度边缘掩码自动过滤前景与背景间的飞点拉丝。
-  - 4.5cm 空间哈希体素网格（`VoxelPointCloud`）实时去重均值融合，并剔除孤立悬浮噪点。
+  - 3 cm 空间哈希体素网格（`VoxelPointCloud`）实时去重均值融合，并剔除孤立悬浮噪点。
   - GPU 着色器支持**随视角动态切开前墙**，旋转任意角度都不会遮挡室内视野。
 - **建筑级参数化白模与空间距离感**：
   - 转满一圈后即开始用全部深度帧联合求解房间长宽高（深度网络直接输出米数，再结合约 1.35 m 的手持高度定尺度），并标注误差范围；测不准或无法测量时会明确提示，可随时输入实际尺寸校准。竖屏、原地转满一圈效果最好。
   - 每个方向自动挑最清晰的一张送云端识别；同一件家具在多张画面里的结果按方位合并、投票命名，只出现一次且被其他画面否定的误报会被剔除。识别出的家具还用来区分柜子和墙面，提高尺寸测量的稳定性。
-  - 融合云端 VLM 输出的估算距离（`distanceM`）、摆放关系（靠墙 / 墙角 / 桌面 / 中央）与真实尺寸，自动屏蔽窗帘/挂画/地毯等非家具误建，并将家具按旋转后真实尺寸贴墙对齐、防碰撞穿模。
+  - 自动屏蔽窗帘/挂画/地毯等非家具误建；家具按真实尺寸贴墙对齐，每件都放到离实测位置最近的空位上，不会互相穿插（椅子可以伸到桌下）。
   - 三点建筑泥塑布光、墙厚与踢脚线、柔和落地接触阴影、随视角动态切墙、外圈 **宽 / 深 / 高** 3D 尺规、地面虚线距离尺，以及 **透视 / 俯视 / 内景 / 漫游** 一键视角切换。
 - **真实色彩与三种显示风格**：
   - **实景材质 / 虚实融合 / 建筑白模** 一键切换。家具、家电按类别建模（床头柜、矮柜、空调、冰箱、洗衣机、行李箱、垃圾桶、风扇等），颜色直接从照片里该物体的像素取样。
@@ -58,7 +58,7 @@
 | --- | --- |
 | **前端界面与 3D 渲染** | React 19 + TypeScript + Vite 7 + Three.js 0.180（双同步 WebGL 视口、GPU 点云切墙着色器、参数化家具建模） |
 | **端侧视觉与深度** | `@huggingface/transformers`（Depth Anything V2 Small Metric Indoor q8）+ 平面光流 DfM + 深度边缘掩码 |
-| **空间重建与布局拟合** | `VoxelPointCloud`（4.5cm 3D 体素融合）+ 多帧视差联合房间求解 + 家具贴墙对齐 / 碰撞分离 / 桌面吸附 |
+| **空间重建与布局拟合** | `VoxelPointCloud`（3 cm 3D 体素融合）+ 多帧视差联合房间求解 + 家具贴墙对齐 / 碰撞分离 / 桌面吸附 |
 | **云端空间 VLM 后端** | Cloudflare Workers（Static Assets + Workers AI 绑定）及本地 Express 5 服务（`server.js`） |
 
 ### 目录结构
@@ -152,12 +152,12 @@ npx wrangler deploy
 - **Clean 3D Voxel-Fused Point Cloud**:
   - Automatically loads **Depth Anything V2 Small Metric Indoor (q8)** in the background for depth. Offline or on constrained networks it falls back to planar optical-flow DfM, which only projects the images onto a default-sized room and **cannot measure its size**.
   - Relative depth-discontinuity edge masking removes flying-pixel streaks between foreground furniture and background walls.
-  - 4.5 cm spatial hash voxel grid (`VoxelPointCloud`) averages repeated observations and prunes isolated outlier noise.
+  - 3 cm spatial hash voxel grid (`VoxelPointCloud`) averages repeated observations and prunes isolated outlier noise.
   - Custom GPU vertex shader dynamically **cuts away camera-facing front walls** so the room interior stays unobstructed from any orbit angle.
 - **Architectural White Model with Spatial Depth & Scale**:
   - Once you have turned full circle, all depth frames are solved jointly for the room's width, depth and height (scaled by an assumed ~1.35 m hand-held camera height) with an error range. Unreliable or unmeasured sizes are labelled, and you can enter tape-measured values at any time. Works best in portrait orientation, turning a full circle on the spot.
   - Sends the sharpest picture of every direction for recognition, then merges the sightings of each object by bearing, votes on its name, and drops one-off reports that other pictures contradict. Recognized furniture also helps tell wardrobes from walls when measuring the room.
-  - Fuses VLM spatial priors (`distanceM`, `placement`, realistic object dimensions), filters out things that are not furniture (wall art, rugs, curtains), snaps wall-backed furniture flush against walls with inward orientation, and resolves floor AABB collisions.
+  - Filters out things that are not furniture (wall art, rugs, curtains), snaps wall-backed furniture flush against walls with inward orientation, and resolves floor AABB collisions.
   - 3-point clay studio lighting, wall thickness & baseboards, grounded soft contact shadows, dynamic camera-facing wall cutaway, outer **Width / Depth / Height** 3D rulers, dashed floor distance lines, and one-tap **Iso / Top-Down / Interior / Walk-Through** camera presets.
 - **Real Colours and Three Looks**:
   - One tap switches between **Realistic / Hybrid / Clay**. Furniture and appliances have models of their own (nightstand, cabinet, AC, fridge, washer, luggage, trash bin, fan and more), coloured from the pixels of the object in the photo.
@@ -173,7 +173,7 @@ npx wrangler deploy
 | --- | --- |
 | **Frontend & 3D Rendering** | React 19 + TypeScript + Vite 7 + Three.js 0.180 (synced dual WebGL viewports, GPU point-cloud cutaway shader, parametric furniture models) |
 | **On-Device Depth & Vision** | `@huggingface/transformers` (Depth Anything V2 Small Metric Indoor q8) + planar optical-flow DfM + depth edge mask |
-| **3D Fusion & Layout Fitting** | `VoxelPointCloud` (4.5 cm 3D voxel fusion) + joint multi-frame room solver + wall snapping, collision separation & tabletop snapping |
+| **3D Fusion & Layout Fitting** | `VoxelPointCloud` (3 cm 3D voxel fusion) + joint multi-frame room solver + wall snapping, collision separation & tabletop snapping |
 | **Cloud Spatial VLM Backend** | Cloudflare Workers (Static Assets + Workers AI binding) and local Express 5 server (`server.js`) |
 
 ### Getting Started

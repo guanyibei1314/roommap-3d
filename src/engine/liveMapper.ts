@@ -63,8 +63,10 @@ import { sampleObjectColors } from './objectColor';
 import { VoxelPointCloud } from './voxelCloud';
 
 const DEG = Math.PI / 180;
-const VOXEL_SIZE_M = 0.045;
-const MAX_VOXELS = 52000;
+const VOXEL_SIZE_M = 0.03;
+const MAX_VOXELS = 110000;
+/** Columns kept of each depth map; the network itself puts out about 300. */
+const DEPTH_FRAME_WIDTH = 192;
 const MAX_KEYFRAMES = 24;
 const MAX_TRAJECTORY = 240;
 const COVERAGE_BINS = 24; // 15° per bin across 360°
@@ -86,11 +88,12 @@ const MAX_TARGET_VIEWS = 12;
 const VIEW_SETTLE_MS = 700;
 /** A walking camera sees new things in directions it already covered. */
 const WALK_VIEW_LIFETIME_MS = 8000;
-const FAST_TURN_DPS = 40;
+const FAST_TURN_DPS = 28;
 
-// Together these keep a scan below the server's per-IP limit of 40 requests per minute
-const RECOGNITION_INTERVAL_MS = 2000;
-const RECOGNITION_CONCURRENCY = 2;
+// Keeps a scan below the server's per-IP limit of 60 requests per minute
+const RECOGNITION_INTERVAL_MS = 1100;
+/** One answer takes about five seconds, in which a slow turn reaches three or four new sectors. */
+const RECOGNITION_CONCURRENCY = 5;
 const RECOGNITION_ATTEMPTS = 2;
 const MAX_CONSECUTIVE_FAILURES = 3;
 const FAILURE_PAUSE_MS = 12000;
@@ -562,12 +565,25 @@ export class LiveRoomMapper {
       const ready = this.views.filter(
         (v) => v.state === 'waiting' && now >= v.retryAt && this.isSettled(v, now) && this.canRecognize(v)
       );
-      const here = this.viewKey(this.currentPose());
-      const next = ready.find((v) => v.key === here) ?? ready[0];
-      if (!next) return;
+      if (ready.length === 0) return;
+      // Directions far from everything asked about so far come first: that way the whole room is
+      // known early, and the pictures in between only confirm it
+      const asked = this.views.filter((v) => v.state === 'running' || v.state === 'done');
+      const news = (v: ViewSlot) =>
+        Math.min(
+          Math.PI,
+          ...asked.map((o) => Math.abs(wrapAngle(o.pose.yaw - v.pose.yaw)) + Math.abs(o.pose.pitch - v.pose.pitch))
+        );
+      const next = ready.reduce((a, b) => (news(b) > news(a) ? b : a));
       this.lastRecognitionAt = now;
       void this.recognize(next);
     }
+  }
+
+  /** Full pictures take 5 MB each, too much for a phone to keep for a whole scan. */
+  private releasePicture(v: ViewSlot): void {
+    const isOver = (state: string) => state === 'done' || state === 'failed';
+    if (isOver(v.state) && isOver(v.depthState)) v.canvas.width = v.canvas.height = 0;
   }
 
   private canRecognize(v: ViewSlot): boolean {
@@ -646,6 +662,7 @@ export class LiveRoomMapper {
     } finally {
       if (gen === this.generation) this.recognitionInFlight--;
     }
+    this.releasePicture(v);
     this.afterBackgroundStep();
   }
 
@@ -680,7 +697,7 @@ export class LiveRoomMapper {
     const gen = this.generation;
     this.depthInFlight = true;
     try {
-      const w = 144;
+      const w = DEPTH_FRAME_WIDTH;
       const h = Math.max(72, Math.round(w / Math.max(0.45, aspect)));
       const rgba = this.rgb.draw(source, w, h).getImageData(0, 0, w, h).data;
       const result = toDepthResult(await runDepth(source, aspect), pose, aspect, w);
@@ -701,6 +718,7 @@ export class LiveRoomMapper {
     } finally {
       if (gen === this.generation) this.depthInFlight = false;
     }
+    if (slot) this.releasePicture(slot);
     this.maybeSolveRoom();
     this.afterBackgroundStep();
   }

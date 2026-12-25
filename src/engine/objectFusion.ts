@@ -71,7 +71,9 @@ const LARGE_CATEGORIES = new Set<ObjectCategory>(['bed', 'sofa', 'wardrobe']);
 /** An object this close to the picture edge may be missing without that meaning anything. */
 const MISS_MARGIN = 0.1;
 /** A single sighting this certain is kept although one other picture does not confirm it. */
-const SURE_CONFIDENCE = 0.8;
+const SURE_CONFIDENCE = 0.9;
+/** The cloud model is nearly always surer than this of things that are really there. */
+const DOUBTFUL_CONFIDENCE = 0.7;
 
 /** Categories the vision model tends to swap for the same physical object. */
 const LOOKALIKES: ObjectCategory[][] = [
@@ -187,7 +189,15 @@ function frontDistance(
       ratio > 1.3 || ratio < 1 / 1.3 ? Math.min(fromMap, fromFloor) : (fromMap + fromFloor) / 2;
     return { distance, measured: true };
   }
-  const guess = s.distanceM === undefined ? null : s.distanceM * Math.cos(centre(elevation));
+  // Without depth, how tall the thing looks compared with others of its kind tells the distance
+  const isWhole = y > EDGE && y + h < 1 - EDGE;
+  const looksTall = Math.tan(elevation.max) - Math.tan(elevation.min);
+  const guess =
+    s.distanceM !== undefined
+      ? s.distanceM * Math.cos(centre(elevation))
+      : isWhole && looksTall > 0.02
+        ? clamp(DEFAULT_DIMS[s.category][1] / looksTall, 0.5, 7)
+        : null;
   if (fromFloor !== null) {
     return { distance: guess === null ? fromFloor : Math.min(fromFloor, guess * 1.3), measured: false };
   }
@@ -383,9 +393,11 @@ function isContradicted(cluster: Cluster, others: Cluster[]): boolean {
 
 function isCredible(cluster: Cluster, clusters: Cluster[], views: RecognizedView[]): boolean {
   if (cluster.members.length > 1) return true;
+  const { rawLabel, confidence } = cluster.members[0].sighting;
+  if (rawLabel === 'vlm' && confidence < DOUBTFUL_CONFIDENCE) return false;
   if (isContradicted(cluster, clusters)) return false;
   const misses = countMisses(cluster, views);
-  return misses === 0 || (misses === 1 && cluster.members[0].sighting.confidence >= SURE_CONFIDENCE);
+  return misses === 0 || (misses === 1 && confidence >= SURE_CONFIDENCE);
 }
 
 function clusterPosition({ members }: Cluster): [number, number] {

@@ -211,6 +211,18 @@ describe('recognition replies', () => {
     expect(parse(cut).objects.map((o) => o.name)).toEqual(['双人床', '衣柜']);
   });
 
+  test('the short form of a reply is spelled out', () => {
+    const text = '```json\n{"room":"卧室","size":[3.8,4.2],"objects":[' +
+      '{"box_2d":[500,100,800,600],"label":"bed 双人床","conf":9},' +
+      '{"box_2d":[100,700,900,990],"label":"wardrobe","conf":8},' +
+      '{"box_2d":[100,100,200,200],"label":"desk 书桌","conf":2}]}\n```';
+    const out = parse(text);
+    expect(out).toMatchObject({ roomType: '卧室', estRoomWidthM: 3.8, estRoomDepthM: 4.2 });
+    expect(out.objects.map((o) => [o.category, o.name])).toEqual([['bed', '双人床'], ['wardrobe', 'wardrobe']]);
+    expect(out.objects[0].confidence).toBeGreaterThan(out.objects[1].confidence);
+    expect(parse(text.slice(0, 150))).toMatchObject({ roomType: '卧室', objects: [{ name: '双人床' }] });
+  });
+
   test('objects without a usable box or with little confidence are left out', () => {
     const out = parse(`{"objects":[
       {"name":"书桌","category":"desk","confidence":0.9},
@@ -250,7 +262,7 @@ test('an outdoor target keeps its box, kind and usual size', () => {
   ]);
   expect(read({ name: '写字楼', category: 'building', box_2d, estHeightM: 60 })[0].estHeightM).toBe(60);
   expect(recognitionTask('object').buildPrompt(['石狮子'])).toContain('石狮子');
-  expect(recognitionTask(undefined).buildPrompt([])).toContain('室内');
+  expect(recognitionTask(undefined).buildPrompt([])).toContain('家具');
 });
 
 describe('model files', () => {

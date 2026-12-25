@@ -4,9 +4,9 @@
  */
 import { resolveCustomBaseUrl } from './vlmGuards.js';
 
-/** Eight objects take ~900 tokens in Chinese JSON; a lower cap cuts the reply off mid-object. */
+/** Sixteen objects take ~700 tokens; a lower cap cuts the reply off mid-object. */
 export const MAX_REPLY_TOKENS = 1800;
-const MAX_OBJECTS = 12;
+const MAX_OBJECTS = 16;
 const MIN_CONFIDENCE = 0.35;
 
 const VALID_CATEGORIES = new Set([
@@ -402,7 +402,7 @@ function salvageTruncatedReply(text) {
     pos = end + 1;
   }
   if (objects.length === 0) return null;
-  const roomType = text.match(/"roomType"\s*:\s*"([^"]*)"/)?.[1];
+  const roomType = text.match(/"room(?:Type)?"\s*:\s*"([^"]*)"/)?.[1];
   return { roomType, objects };
 }
 
@@ -440,31 +440,37 @@ export function buildRecognitionPrompt(knownObjects) {
   const known = Array.isArray(knownObjects) ? knownObjects.filter((s) => s.trim()) : [];
   const knownHint =
     known.length > 0
-      ? `\n- 其他角度已识别出：${JSON.stringify(known)}。同一件物体请沿用原名；这张图里看不到的不要输出。`
+      ? `\n- 其他角度已识别出：${JSON.stringify(known)}。同一件物体请沿用原名；这张照片里看不到的不要写。`
       : '';
 
-  return `找出这张室内照片里的家具和物品，最多 ${MAX_OBJECTS} 个，先大件后小件。
+  // Every character of the reply costs time: this short form takes a third of the time that one
+  // with a field per property takes, and finds as much. `box_2d` + `label` is Gemma's own format;
+  // plain lines of numbers are shorter still, but then it misses more.
+  return `找出照片里所有的家具、家电、门和窗，先大件后小件，最多 ${MAX_OBJECTS} 个。
 
-规则：
-- 逐一检查画面的左侧、中间、右侧和角落，大件家具和家电不要漏。
-- 每件实物单独输出一条。两把椅子就输出两条，各自画框。
-- 只输出看得清、能确定的物体，不确定就不要输出。镜子里的倒影、屏幕里的画面不算。
-- 被照片边缘截断的大件家具也要输出，框只画看得见的部分。
-- 房门和窗户也要输出，排在大件家具后面：窗户的框不含窗帘，窗帘完全遮住就不要输出；柜门不算门。
-- 不要输出墙、地板、天花板、窗帘、地毯、挂画、相框。${knownHint}
+- 看遍左侧、中间、右侧、角落和远处，大件不要漏；每件单独一条，两把椅子就写两条。
+- 被照片边缘截断的也要写，框只画看得见的部分，紧贴物体边缘。
+- 只写看得清、能确定的。镜子里的倒影、屏幕里的画面不算。
+- 不写墙、地板、天花板、窗帘、地毯、挂画、抱枕和桌上的小杂物。${knownHint}
 
-字段：
-- box_2d：[ymin, xmin, ymax, xmax]，0 到 1000 的整数，紧贴物体边缘。
-- name：具体的中文名，2 到 8 个字，如 双人床、床头柜、电视柜、冰箱、人体工学椅、显示器、落地灯。
-- category：只能是 bed、desk、table、nightstand、chair、sofa、wardrobe、shelf、cabinet、fridge、washer、ac、appliance、trash_bin、luggage、fan、tv、monitor、laptop、lamp、plant、door、window、small_item。茶几、餐桌用 table；床头柜用 nightstand；书桌、电脑桌用 desk；比人高的衣柜、储物柜用 wardrobe；齐腰高的电视柜、鞋柜、斗柜、餐边柜、文件柜用 cabinet；书架、置物架用 shelf；冰箱用 fridge；洗衣机、烘干机、洗碗机用 washer；空调用 ac，挂机、柜机都算；微波炉、烤箱、饮水机、空气净化器用 appliance；行李箱用 luggage；挂墙或放电视柜上的大屏用 tv，桌上的屏幕用 monitor；放不进前面各类的用 small_item。
-- confidence：把握程度，0 到 1。
-- distanceM：离相机多少米。
-- placement：against_wall、corner、center、on_surface（放在桌面或柜面上）。
+类别只能是：bed、desk（书桌、电脑桌）、table（茶几、餐桌、边几）、nightstand（床头柜）、chair（椅、凳）、sofa、wardrobe（比人高的衣柜、储物柜）、shelf（书架、置物架）、cabinet（斗柜、电视柜、鞋柜、餐边柜、文件柜）、fridge、washer（洗衣机、烘干机、洗碗机）、ac（空调，挂机、柜机都算）、appliance（微波炉、饮水机、空气净化器等）、trash_bin、luggage、fan、tv（挂墙或柜上的大屏）、monitor（桌上的屏幕）、laptop、lamp、plant、door（房门，柜门不算）、window、small_item（其他较大的物品）。
 
-roomType 填房间类型，summary 用一句话描述画面，estRoomWidthM 和 estRoomDepthM 填整个房间的估计尺寸（米），看不出来就省略。
+只输出 JSON，room 是房间类型，size 是估计的整个房间宽和深（米）：
+{"room":"书房","size":[3.8,4.2],"objects":[{"box_2d":[520,310,840,690],"label":"desk 实木书桌","conf":9}]}
+box_2d 是 [ymin, xmin, ymax, xmax]，0 到 1000 的整数；label 是"类别 中文名"；conf 是把握程度 1 到 9。`;
+}
 
-只输出 JSON：
-{"roomType":"书房","summary":"靠墙一张书桌，桌上有显示器","estRoomWidthM":3.8,"estRoomDepthM":4.2,"objects":[{"box_2d":[520,310,840,690],"name":"实木书桌","category":"desk","confidence":0.92,"distanceM":2.1,"placement":"against_wall"}]}`;
+/** Spells out the short reply form that `buildRecognitionPrompt` asks for. */
+function expandShortItem(item) {
+  if (typeof item.label !== 'string' || item.category || item.name) return item;
+  const [, category = '', name] = item.label.trim().match(/^([a-z_]+)?[\s:：,，]*(.*)$/i);
+  const conf = Number(item.conf);
+  return {
+    ...item,
+    category: category.toLowerCase(),
+    name: name || category,
+    confidence: item.conf == null || !Number.isFinite(conf) ? undefined : conf > 1 ? Math.min(conf / 9.5, 0.95) : conf,
+  };
 }
 
 function attachOptionalSpatialFields(out, item, category, name) {
@@ -514,8 +520,9 @@ function attachOptionalSpatialFields(out, item, category, name) {
 }
 
 function attachOptionalRoomDims(payload, src) {
+  const [sizeW, sizeD] = Array.isArray(src.size) ? src.size : [];
   const estRoomWidthM = clampOptionalMeters(
-    src.estRoomWidthM ?? src.est_room_width_m ?? src.roomWidthM,
+    src.estRoomWidthM ?? src.est_room_width_m ?? src.roomWidthM ?? sizeW,
     2.0,
     9.0,
     2
@@ -523,7 +530,7 @@ function attachOptionalRoomDims(payload, src) {
   if (estRoomWidthM !== undefined) payload.estRoomWidthM = estRoomWidthM;
 
   const estRoomDepthM = clampOptionalMeters(
-    src.estRoomDepthM ?? src.est_room_depth_m ?? src.roomDepthM,
+    src.estRoomDepthM ?? src.est_room_depth_m ?? src.roomDepthM ?? sizeD,
     2.0,
     9.0,
     2
@@ -559,8 +566,9 @@ export function normalizeRecognitionReply(parsed, provider, model) {
   const rawList = Array.isArray(src.objects) ? src.objects : Array.isArray(src.items) ? src.items : [];
 
   const objects = [];
-  for (const item of rawList) {
-    if (!item || typeof item !== 'object') continue;
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = expandShortItem(raw);
     const name = String(item.name || item.label || '').trim().slice(0, 24);
     if (isExcludedArchitecturalItem(name, item.category)) continue;
     // Without a box there is no telling where the object stands
@@ -587,7 +595,7 @@ export function normalizeRecognitionReply(parsed, provider, model) {
   const payload = {
     provider,
     model,
-    roomType: typeof src.roomType === 'string' ? src.roomType.trim().slice(0, 24) : '',
+    roomType: String(src.roomType ?? src.room ?? '').trim().slice(0, 24),
     summary: typeof src.summary === 'string' ? src.summary.trim().slice(0, 120) : '',
     objects,
   };
