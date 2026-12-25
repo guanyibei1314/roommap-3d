@@ -474,6 +474,66 @@ body,
   margin-bottom: 6px;
 }
 
+.room-size {
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.room-size-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.room-size-status.warn > span {
+  color: #fbbf24;
+}
+
+.room-size-status .btn-export {
+  flex-shrink: 0;
+}
+
+.room-size-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.room-size-form label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.room-size-form input {
+  width: 52px;
+  padding: 4px 6px;
+  border: 1px solid var(--border-dark);
+  border-radius: 6px;
+  background: #0f172a;
+  color: white;
+  font-size: 16px;
+}
+
+.room-size-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.room-size-form .btn-export:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.room-size-hint {
+  width: 100%;
+  color: #fda4af;
+}
+
 .summary-text {
   font-size: 12px;
   line-height: 1.5;
@@ -1429,6 +1489,7 @@ body,
 
 .live-camera-pane {
   position: relative;
+  container-type: size;
   flex: 0 0 38%;
   min-width: 280px;
   max-width: 480px;
@@ -1437,10 +1498,17 @@ body,
   overflow: hidden;
 }
 
+.live-picture {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  aspect-ratio: var(--picture-aspect);
+  width: min(100cqw, 100cqh * var(--picture-aspect));
+}
+
 .live-video-el {
   width: 100%;
   height: 100%;
-  object-fit: cover;
   display: block;
 }
 
@@ -1525,6 +1593,37 @@ body,
   left: 2px;
 }
 
+.live-target-switch {
+  position: absolute;
+  top: 40px;
+  left: 50%;
+  z-index: 6;
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  transform: translateX(-50%);
+}
+
+.live-target-switch button {
+  min-height: 40px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.live-target-switch button.active {
+  background: #2563eb;
+  color: #fff;
+}
+
 .live-compass-badge {
   position: absolute;
   top: 8px;
@@ -1573,6 +1672,26 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
   backdrop-filter: blur(6px);
+}
+
+.live-camera-hint.is-warning {
+  background: rgba(180, 83, 9, 0.92);
+  color: #ffffff;
+}
+
+.live-finishing {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  text-align: center;
+  background: rgba(2, 6, 23, 0.86);
+  color: #e2e8f0;
 }
 
 .live-camera-fallback {
@@ -1841,7 +1960,7 @@ body,
   }
 
   .live-camera-pane {
-    flex: 0 0 34%;
+    flex: 0 0 42%;
     width: 100%;
     min-width: 0;
     max-width: none;

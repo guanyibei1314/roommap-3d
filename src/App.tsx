@@ -22,10 +22,12 @@ import {
 } from 'lucide-react';
 import { DualViewport3D, type PointColorMode, type ViewLayoutMode } from './components/DualViewport3D';
 import { LiveScanView } from './components/LiveScanView';
+import { RoomSizeEditor } from './components/RoomSizeEditor';
 import { ScanModal } from './components/ScanModal';
 import { VlmSettingsModal } from './components/VlmSettingsModal';
 import { createDemoRoomScan } from './engine/demoRoom';
 import { exportFittedRoomGLB, exportPointCloudPLY, exportRoomJSON } from './engine/exporters';
+import { resizeScan } from './engine/roomFitter';
 import { deleteSavedScan, listSavedScans, saveScanToLocal } from './engine/storage';
 import type { RoomScanResult, ScanSettings } from './types';
 
@@ -34,6 +36,7 @@ const SETTINGS_KEY = 'roommap3d_settings_v2';
 const DEFAULT_SETTINGS: ScanSettings = {
   mode: 'ai_hybrid',
   scanMotion: 'pan360',
+  liveTarget: 'room',
   keyframeCount: 12,
   mirror: 'auto',
   vlm: {
@@ -170,6 +173,13 @@ export function App() {
     }
   };
 
+  const handleCalibrateSize = async (size: { width: number; depth: number; height: number }) => {
+    const nextScan = resizeScan(activeScan, size, 'user');
+    setActiveScan(nextScan);
+    await saveScanToLocal(nextScan);
+    setSavedScans(await listSavedScans());
+  };
+
   const togglePlayReplay = () => {
     if (isPlaying) {
       setIsPlaying(false);
@@ -271,6 +281,7 @@ export function App() {
             selectedObjectId={selectedObjectId}
             onSelectObject={(id) => setSelectedObjectId(id)}
             measureMode={measureMode}
+            paused={liveScanOpen}
           />
 
           {/* FLOATING BOTTOM TOOL & REPLAY DOCK */}
@@ -345,10 +356,22 @@ export function App() {
           <div className="inspector-section summary-card">
             <div className="meta-line">
               <span>{activeScan.structure.width}m × {activeScan.structure.depth}m × {activeScan.structure.height}m</span>
-              <span>{(activeScan.structure.width * activeScan.structure.depth).toFixed(1)} m²</span>
+              {activeScan.structure.kind !== 'object' && (
+                <span>{(activeScan.structure.width * activeScan.structure.depth).toFixed(1)} m²</span>
+              )}
             </div>
+            <RoomSizeEditor
+              key={activeScan.id}
+              scan={activeScan}
+              onCalibrate={handleCalibrateSize}
+            />
             <p className="summary-text">{activeScan.summary}</p>
             <div className="pipeline-tag">{activeScan.pipelineMode}</div>
+            {activeScan.vlmError && (
+              <div className="error-alert" role="alert">
+                云端家具识别未全部成功，物体清单可能不完整：{activeScan.vlmError}
+              </div>
+            )}
           </div>
 
           <div className="search-box">
@@ -484,6 +507,7 @@ export function App() {
         open={liveScanOpen}
         onClose={() => setLiveScanOpen(false)}
         settings={settings}
+        onUpdateSettings={updateSettings}
         onComplete={handleScanComplete}
         onSwitchToUpload={() => {
           setLiveScanOpen(false);

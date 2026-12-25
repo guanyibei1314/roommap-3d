@@ -28,8 +28,15 @@ export class VoxelPointCloud {
   private frames: Uint16Array;
   private keys: Int32Array;
   private count = 0;
+  private skipBeforePrune = 0;
 
-  constructor(voxelSize = 0.045, maxVoxels = 52000) {
+  /** Points further out are dropped as mistakes, and heights are capped, to suit a room or `extent`. */
+  private readonly limits: { side: number; low: number; high: number; top: number };
+
+  constructor(voxelSize = 0.045, maxVoxels = 52000, extent?: { side: number; height: number }) {
+    this.limits = extent
+      ? { side: extent.side, low: 0, high: extent.height, top: extent.height }
+      : { side: 16, low: -1.5, high: 6.5, top: 2.65 };
     this.voxelSize = Math.max(0.015, voxelSize);
     this.invVoxelSize = 1 / this.voxelSize;
     this.maxVoxels = Math.max(4000, maxVoxels);
@@ -49,6 +56,7 @@ export class VoxelPointCloud {
   public clear(): void {
     this.map.clear();
     this.count = 0;
+    this.skipBeforePrune = 0;
   }
 
   /**
@@ -69,10 +77,10 @@ export class VoxelPointCloud {
       !Number.isFinite(x) ||
       !Number.isFinite(y) ||
       !Number.isFinite(z) ||
-      Math.abs(x) > 16 ||
-      Math.abs(z) > 16 ||
-      y < -1.5 ||
-      y > 6.5
+      Math.abs(x) > this.limits.side ||
+      Math.abs(z) > this.limits.side ||
+      y < this.limits.low ||
+      y > this.limits.high
     ) {
       return;
     }
@@ -114,7 +122,14 @@ export class VoxelPointCloud {
     }
 
     if (this.count >= this.maxVoxels) {
+      // Pruning walks the whole grid. When it cannot free much, running it for every new
+      // point would stall the live view, so skip points for a while instead.
+      if (this.skipBeforePrune > 0) {
+        this.skipBeforePrune--;
+        return;
+      }
       this.pruneSparseVoxels();
+      if (this.count > this.maxVoxels * 0.9) this.skipBeforePrune = this.maxVoxels;
       if (this.count >= this.maxVoxels) return;
     }
 
@@ -312,10 +327,10 @@ export class VoxelPointCloud {
             continue;
           }
         }
-        py = Math.max(0, Math.min(clip ? clip.maxY : 2.65, py));
+        py = Math.max(0, Math.min(clip ? clip.maxY : this.limits.top, py));
       } else {
         px = this.pos[s3];
-        py = Math.max(0, Math.min(2.65, this.pos[s3 + 1]));
+        py = Math.max(0, Math.min(this.limits.top, this.pos[s3 + 1]));
         pz = this.pos[s3 + 2];
       }
       const d3 = outCount * 3;

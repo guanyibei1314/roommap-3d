@@ -6,12 +6,20 @@ export type ObjectCategory =
   | 'sofa'
   | 'wardrobe'
   | 'shelf'
+  | 'cabinet'
+  | 'fridge'
+  | 'washer'
+  | 'ac'
   | 'tv'
   | 'monitor'
   | 'laptop'
   | 'lamp'
   | 'plant'
-  | 'small_item';
+  | 'small_item'
+  // Outdoor scans of a single thing
+  | 'building'
+  | 'vehicle'
+  | 'object';
 
 export interface BoundingBox2D {
   x: number; // normalized [0, 1] left
@@ -47,6 +55,7 @@ export interface RawKeyframe {
   dataUrl: string;
   gyroYaw?: number;
   gyroPitch?: number;
+  panDirection?: 1 | -1; // measured sweep direction, +1 = turning left (counter-clockwise)
 }
 
 export interface PointCloudData {
@@ -72,6 +81,14 @@ export interface RoomStructure {
   center: [number, number];
   rotationY: number;
   walls: RoomWall[];
+  /** 'object' = the size is that of a single thing scanned from outside, not of a room. */
+  kind?: 'room' | 'object';
+  /** Where width/depth come from. Missing on scans saved by older versions. */
+  sizeSource?: 'depth' | 'vlm' | 'assumed' | 'user';
+  sizeErrorPct?: number; // expected width/depth error for sizeSource 'depth'
+  heightMeasured?: boolean;
+  /** False if an object was only seen from one side, so that its depth is a guess. */
+  depthObserved?: boolean;
 }
 
 export type ObjectPlacement = 'against_wall' | 'corner' | 'center' | 'on_surface';
@@ -108,6 +125,7 @@ export interface RoomScanResult {
   roomType: string;
   summary: string;
   pipelineMode: string;
+  vlmError?: string; // set when cloud recognition was requested but never succeeded
   pointCloud: PointCloudData;
   trajectory: CameraPose[];
   structure: RoomStructure;
@@ -126,6 +144,8 @@ export interface VlmConfig {
 export interface ScanSettings {
   mode: 'ai_hybrid' | 'dfm_fast';
   scanMotion: 'pan360' | 'walk';
+  /** What a live scan is about: the room around the user, or one thing outdoors. */
+  liveTarget: 'room' | 'object';
   keyframeCount: number;
   mirror: 'auto' | 'hf-mirror' | 'huggingface';
   vlm: VlmConfig;
@@ -168,6 +188,14 @@ export interface LiveMapperStats {
   coveragePct: number; // 0..100 estimated horizontal angular coverage
   fps: number;
   depthEngine?: 'ai_depth' | 'dfm_planar';
+  depthModel: { state: 'idle' | 'loading' | 'ready' | 'failed'; progress: number };
+  /** Directions sent for recognition so far, and how many of them still await an answer. */
+  viewCount: number;
+  pendingViews: number;
+  /** Object scans: whether the target fits into the picture. */
+  targetFrame?: 'whole' | 'cut' | 'missing';
+  /** Too fast for sharp pictures. */
+  turningTooFast: boolean;
 }
 
 export interface LiveMapperUpdate {

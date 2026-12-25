@@ -1,4 +1,10 @@
 import type { RawKeyframe } from '../types';
+import { votePanDirection } from './panGeometry';
+import { estimateOpticalFlowBetweenFrames, toGrayscale } from './visionAI';
+
+const FLOW_W = 160;
+const FLOW_H = 120;
+const PAN_PROBE_GAP_SEC = 0.2;
 
 /**
  * Estimates image sharpness via Laplacian variance on a downsampled grayscale buffer.
@@ -84,6 +90,19 @@ export async function extractKeyframesFromVideo(
       video.currentTime = clamped;
     });
 
+  // Keyframes are too far apart for optical flow, so the sweep direction is measured on
+  // separate pairs of nearly consecutive frames.
+  const flowCanvas = document.createElement('canvas');
+  flowCanvas.width = FLOW_W;
+  flowCanvas.height = FLOW_H;
+  const flowCtx = flowCanvas.getContext('2d', { willReadFrequently: true });
+  const grabGray = async (timeSec: number) => {
+    await seekTo(timeSec);
+    flowCtx!.drawImage(video, 0, 0, FLOW_W, FLOW_H);
+    return toGrayscale(flowCtx!.getImageData(0, 0, FLOW_W, FLOW_H).data, FLOW_W, FLOW_H);
+  };
+  const panFlows: number[] = [];
+
   for (let i = 0; i < safeCount; i++) {
     const windowStart = (i / safeCount) * duration;
     const windowEnd = ((i + 1) / safeCount) * duration;
@@ -107,6 +126,13 @@ export async function extractKeyframesFromVideo(
       }
     }
 
+    if (flowCtx) {
+      const probeAt = windowStart + (windowEnd - windowStart) * 0.65;
+      const before = await grabGray(probeAt);
+      const after = await grabGray(probeAt + PAN_PROBE_GAP_SEC);
+      panFlows.push(estimateOpticalFlowBetweenFrames(before, after, FLOW_W, FLOW_H).medianDx);
+    }
+
     keyframes.push({
       index: i,
       timestamp: bestTime,
@@ -122,7 +148,8 @@ export async function extractKeyframesFromVideo(
   }
 
   URL.revokeObjectURL(url);
-  return keyframes;
+  const panDirection = votePanDirection(panFlows);
+  return keyframes.map((kf) => ({ ...kf, panDirection }));
 }
 
 /**

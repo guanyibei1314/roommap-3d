@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { CROSS_ORIGIN_ISOLATION_HEADERS } from './shared/modelFiles.js';
 
 const EXTERNAL_MODULES = [
   'react',
@@ -9,21 +10,26 @@ const EXTERNAL_MODULES = [
   'three/examples/jsm/controls/OrbitControls.js',
   'three/examples/jsm/exporters/GLTFExporter.js',
   'lucide-react',
-  '@huggingface/transformers',
 ];
 
 export default defineConfig({
   plugins: [react()],
   server: {
     port: 5173,
+    headers: CROSS_ORIGIN_ISOLATION_HEADERS,
     proxy: {
       '/api': 'http://127.0.0.1:8080',
+      '/hf': 'http://127.0.0.1:8080',
     },
   },
   esbuild: {
     minifyIdentifiers: false,
     minifySyntax: true,
     minifyWhitespace: true,
+  },
+  worker: {
+    format: 'es',
+    rollupOptions: { output: { entryFileNames: 'assets/[name].js' } },
   },
   build: {
     outDir: 'dist',
@@ -36,11 +42,10 @@ export default defineConfig({
         chunkFileNames: 'assets/[name].js',
         assetFileNames: 'assets/[name][extname]',
         manualChunks(id) {
-          if (id.includes('/src/engine/visionAI')) return 'vision';
+          if (id.includes('/src/engine/videoExtractor')) return 'video';
           if (id.includes('/src/engine/liveMapper')) return 'live-engine';
-          if (id.includes('/src/engine/roomFitter')) return 'fitter';
           if (id.includes('/src/engine/demoRoom')) return 'demo';
-          if (id.includes('/src/engine/')) return 'utils';
+          if (/\/(?:src\/engine|shared)\//.test(id)) return 'engine';
           if (id.includes('/src/components/furnitureModels')) return 'furniture';
           if (id.includes('/src/components/simRoomRenderer')) return 'sim-room';
           if (id.includes('/src/components/DualViewport3D')) return 'viewport';
