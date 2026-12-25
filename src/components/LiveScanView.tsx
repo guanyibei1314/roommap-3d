@@ -16,7 +16,12 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { DualViewport3D, type PointColorMode, type ViewLayoutMode } from './DualViewport3D';
+import {
+  DualViewport3D,
+  type ModelRenderMode,
+  type PointColorMode,
+  type ViewLayoutMode,
+} from './DualViewport3D';
 import { SimRoomRenderer } from './simRoomRenderer';
 import { LiveRoomMapper } from '../engine/liveMapper';
 import type {
@@ -79,6 +84,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   const [isScanning, setIsScanning] = useState(false);
   const [layoutMode, setLayoutMode] = useState<ViewLayoutMode>('split');
   const [pointColorMode, setPointColorMode] = useState<PointColorMode>('rgb');
+  const [modelRenderMode, setModelRenderMode] = useState<ModelRenderMode>('realistic');
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null);
   const [liveScan, setLiveScan] = useState<RoomScanResult | null>(null);
   const [stats, setStats] = useState<ExtendedLiveStats>(INITIAL_STATS);
@@ -137,8 +143,9 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+          width: { ideal: 960 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30 },
         },
         audio: false,
       });
@@ -171,7 +178,6 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     }
   }, [stopCameraStream]);
 
-  // Initialize mapper and camera when modal opens
   useEffect(() => {
     if (!open) {
       mountedRef.current = false;
@@ -208,7 +214,6 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     };
   }, [open, settings, startCamera, stopCameraStream, stopIngestionLoop]);
 
-  // Bind DeviceOrientationEvent & DeviceMotionEvent while open (when using real camera)
   useEffect(() => {
     if (!open || cameraState === 'sim') return;
 
@@ -261,7 +266,6 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     };
   }, [open, cameraState]);
 
-  // Initialize & dispose Three.js 3D virtual room simulator when in 'sim' mode
   useEffect(() => {
     if (!open || cameraState !== 'sim') {
       if (simRendererRef.current) {
@@ -285,7 +289,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     };
   }, [open, cameraState]);
 
-  // 320ms frame ingestion loop
+  // High-FPS (~9 FPS / 110ms) frame ingestion & AR tracking loop
   useEffect(() => {
     stopIngestionLoop();
     if (!open || !isScanning) return;
@@ -304,7 +308,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
         if (!simRendererRef.current) {
           simRendererRef.current = new SimRoomRenderer(canvas);
         }
-        simYawRef.current += 0.14;
+        simYawRef.current += 0.068;
         const pitch = -0.09 + Math.sin(simYawRef.current * 1.4) * 0.03;
         simRendererRef.current.renderFrame(simYawRef.current, pitch);
         mapper.updateOrientation(simYawRef.current, pitch);
@@ -312,7 +316,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
           Math.cos(simYawRef.current * 0.6) * 0.14,
           0,
           -Math.sin(simYawRef.current * 0.6) * 0.11,
-          0.32
+          0.11
         );
         source = canvas;
       } else {
@@ -331,7 +335,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
       }
     };
 
-    timerRef.current = window.setInterval(tick, 320);
+    timerRef.current = window.setInterval(tick, 110);
     return () => stopIngestionLoop();
   }, [open, isScanning, cameraState, stopIngestionLoop]);
 
@@ -403,8 +407,9 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
       return { text: '云端识别中', cls: 'vlm-busy' };
     }
     if (stats.vlmStatus === 'ready') {
+      const lat = stats.vlmLatencyMs ? ` ${(stats.vlmLatencyMs / 1000).toFixed(1)}s` : '';
       return {
-        text: stats.vlmCalls > 0 ? `云端已识别 ${stats.vlmCalls}次` : '云端就绪',
+        text: stats.vlmCalls > 0 ? `已识别 ${stats.vlmCalls}次${lat}` : '云端就绪',
         cls: 'vlm-ok',
       };
     }
@@ -415,6 +420,10 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   })();
 
   const depthEngineLabel = stats.depthEngine === 'ai_depth' ? 'AI深度' : '平面光流';
+  const nextModelMode = (): ModelRenderMode =>
+    modelRenderMode === 'realistic' ? 'hybrid' : modelRenderMode === 'hybrid' ? 'clay' : 'realistic';
+  const modelModeLabel =
+    modelRenderMode === 'realistic' ? '实景材质' : modelRenderMode === 'hybrid' ? '虚实融合' : '建筑白模';
 
   return (
     <div className="live-studio-overlay">
@@ -431,7 +440,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
         </div>
 
         <div className="live-stats-strip">
-          <span className="stat-pill">{stats.frameCount} 帧</span>
+          <span className="stat-pill">{stats.fps > 0 ? `${stats.fps.toFixed(0)} FPS` : `${stats.frameCount} 帧`}</span>
           <span className="stat-pill">{formatCompactCount(stats.pointCount)} 点</span>
           <span className="stat-pill">{stats.objectCount} 物体</span>
           <span className="stat-pill">覆盖 {Math.round(stats.coveragePct)}%</span>
@@ -470,10 +479,10 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
           <button
             className={layoutMode === 'whitemodel' ? 'active' : ''}
             onClick={() => setLayoutMode('whitemodel')}
-            title="仅白模"
+            title="仅 3D 模型"
           >
             <Layers size={13} />
-            <span>白模</span>
+            <span>模型</span>
           </button>
         </div>
       </header>
@@ -499,18 +508,21 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
                 <span className="reticle-corner br" />
               </div>
 
-              {/* Cloud VLM 2D object bounding boxes */}
+              {/* Live AR 3D-tracked & Cloud VLM 2D object bounding boxes */}
               {overlays.map((item, idx) => {
                 const topPct = Math.max(0, Math.min(95, item.y * 100));
                 const leftPct = Math.max(0, Math.min(95, item.x * 100));
                 const widthPct = Math.max(4, Math.min(100 - leftPct, item.w * 100));
                 const heightPct = Math.max(4, Math.min(100 - topPct, item.h * 100));
                 const labelInside = topPct < 9;
+                const isConfirmed = item.confirmed !== false;
+                const distTag =
+                  typeof item.distanceM === 'number' ? ` ${item.distanceM.toFixed(1)}m` : '';
 
                 return (
                   <div
-                    key={`${item.name}-${idx}`}
-                    className="live-det-box"
+                    key={`${item.id || item.name}-${idx}`}
+                    className={`live-det-box ${isConfirmed ? (item.tracked ? 'tracked' : 'confirmed') : 'provisional'}`}
                     style={{
                       left: `${leftPct}%`,
                       top: `${topPct}%`,
@@ -520,6 +532,8 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
                   >
                     <span className={`live-det-label ${labelInside ? 'inside' : ''}`}>
                       {item.name}
+                      {distTag}
+                      {!isConfirmed ? ' · 确认中' : ''}
                     </span>
                   </div>
                 );
@@ -544,8 +558,8 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
               {/* Bottom guidance hint */}
               <div className="live-camera-hint">
                 {cameraState === 'sim'
-                  ? '模拟演示流运行中 · 正在实时生成 3D 点云与白模'
-                  : '缓慢平移或环转手机，边走边建图'}
+                  ? '模拟演示流运行中 · AR 实时追踪 + 3D 体素与实景重建'
+                  : '缓慢环转或平移手机，确认后的物体自动锁定 3D 位置与颜色'}
               </div>
             </div>
           )}
@@ -592,6 +606,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
               scan={liveScan}
               layoutMode={layoutMode}
               pointColorMode={pointColorMode}
+              modelRenderMode={modelRenderMode}
               syncCameras={true}
               showThumbnails={true}
               replayFrame={-1}
@@ -602,18 +617,28 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
             />
           )}
 
-          <button
-            className="live-color-toggle"
-            onClick={() => setPointColorMode((m) => (m === 'height' ? 'rgb' : 'height'))}
-            title="切换点云配色"
-          >
-            <Palette size={13} />
-            <span>{pointColorMode === 'height' ? '高度彩虹' : '真实色彩'}</span>
-          </button>
+          <div className="live-floating-toggles">
+            <button
+              className="live-color-toggle"
+              onClick={() => setModelRenderMode(nextModelMode())}
+              title="切换 3D 建模风格（实景材质 / 虚实融合 / 建筑白模）"
+            >
+              <Layers size={13} />
+              <span>{modelModeLabel}</span>
+            </button>
+            <button
+              className="live-color-toggle"
+              onClick={() => setPointColorMode((m) => (m === 'height' ? 'rgb' : 'height'))}
+              title="切换点云配色"
+            >
+              <Palette size={13} />
+              <span>{pointColorMode === 'height' ? '高度彩虹' : '真实色彩'}</span>
+            </button>
+          </div>
 
           {stats.frameCount === 0 && (
             <div className="live-empty-banner">
-              缓慢移动或环转镜头，3D 点云与家具白模将在此实时生长
+              缓慢移动或环转镜头，3D 点云与实景房间模型将在此实时生长
             </div>
           )}
         </section>

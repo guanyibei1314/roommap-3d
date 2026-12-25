@@ -54,12 +54,18 @@ const LABEL_MAP: Record<string, { zh: string; category: ObjectCategory }> = {
   vase: { zh: '花瓶摆件', category: 'small_item' },
   backpack: { zh: '双肩包', category: 'small_item' },
   handbag: { zh: '手提包', category: 'small_item' },
-  suitcase: { zh: '行李箱', category: 'wardrobe' },
-  refrigerator: { zh: '立柜/冰箱', category: 'wardrobe' },
-  microwave: { zh: '微波炉/电器', category: 'small_item' },
+  suitcase: { zh: '行李箱', category: 'luggage' },
+  refrigerator: { zh: '冰箱', category: 'fridge' },
+  microwave: { zh: '微波炉', category: 'appliance' },
+  oven: { zh: '烤箱', category: 'appliance' },
   lamp: { zh: '台灯', category: 'lamp' },
   wardrobe: { zh: '衣柜', category: 'wardrobe' },
+  cabinet: { zh: '矮柜', category: 'cabinet' },
+  nightstand: { zh: '床头柜', category: 'nightstand' },
   shelf: { zh: '书架/置物架', category: 'shelf' },
+  fan: { zh: '电风扇', category: 'fan' },
+  'trash bin': { zh: '垃圾桶', category: 'trash_bin' },
+  'air conditioner': { zh: '壁挂空调', category: 'ac' },
 };
 
 function clamp(v: number, min: number, max: number): number {
@@ -98,6 +104,31 @@ export function toGrayscale(rgba: Uint8ClampedArray, w: number, h: number): Floa
     gray[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
   }
   return gray;
+}
+
+/**
+ * Fast subsampled Laplacian variance sharpness metric.
+ * Higher values indicate crisper, less motion-blurred frames for Cloud VLM recognition.
+ */
+export function computeFrameSharpness(gray: Float32Array, w: number, h: number): number {
+  if (w < 8 || h < 8) return 0;
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+  for (let y = 2; y < h - 2; y += 3) {
+    const row = y * w;
+    for (let x = 2; x < w - 2; x += 3) {
+      const idx = row + x;
+      const lap =
+        gray[idx - 1] + gray[idx + 1] + gray[idx - w] + gray[idx + w] - 4 * gray[idx];
+      sum += lap;
+      sumSq += lap * lap;
+      count++;
+    }
+  }
+  if (count === 0) return 0;
+  const mean = sum / count;
+  return Math.max(0, sumSq / count - mean * mean);
 }
 
 /**
@@ -349,9 +380,9 @@ export function estimateOpticalFlowBetweenFrames(
   h: number
 ): { medianDx: number; medianDy: number; flowMagMap: Float32Array } {
   const patchR = 4;
-  const searchX = 16;
-  const searchY = 8;
-  const step = 10;
+  const searchX = 12;
+  const searchY = 6;
+  const step = 12;
 
   const dxs: number[] = [];
   const dys: number[] = [];
@@ -362,9 +393,9 @@ export function estimateOpticalFlowBetweenFrames(
       const c = prevGray[y * w + x];
       const gx = Math.abs(prevGray[y * w + x + 2] - prevGray[y * w + x - 2]);
       const gy = Math.abs(prevGray[(y + 2) * w + x] - prevGray[(y - 2) * w + x]);
-      if (gx + gy < 10 && Math.abs(c - 128) < 120) continue;
+      if (gx + gy < 11 && Math.abs(c - 128) < 120) continue;
 
-      let bestSad = Infinity;
+      let bestSad = 900;
       let bestDx = 0;
       let bestDy = 0;
 
@@ -377,6 +408,7 @@ export function estimateOpticalFlowBetweenFrames(
             for (let px = -patchR; px <= patchR; px += 2) {
               sad += Math.abs(prevGray[row1 + px] - currGray[row2 + px]);
             }
+            if (sad >= bestSad) break;
           }
           if (sad < bestSad) {
             bestSad = sad;
@@ -390,11 +422,13 @@ export function estimateOpticalFlowBetweenFrames(
         dxs.push(bestDx);
         dys.push(bestDy);
         const mag = Math.hypot(bestDx, bestDy);
-        for (let oy = -step / 2; oy < step / 2; oy++) {
-          for (let ox = -step / 2; ox < step / 2; ox++) {
-            const yy = Math.max(0, Math.min(h - 1, Math.round(y + oy)));
-            const xx = Math.max(0, Math.min(w - 1, Math.round(x + ox)));
-            flowMagMap[yy * w + xx] = mag;
+        const halfStep = step >> 1;
+        for (let oy = -halfStep; oy < halfStep; oy++) {
+          const yy = Math.max(0, Math.min(h - 1, y + oy));
+          const rowOut = yy * w;
+          for (let ox = -halfStep; ox < halfStep; ox++) {
+            const xx = Math.max(0, Math.min(w - 1, x + ox));
+            flowMagMap[rowOut + xx] = mag;
           }
         }
       }
@@ -668,20 +702,54 @@ let cachedDetectPipe: any = null;
 let cachedHostUsed = '';
 let liveDepthLoadingPromise: Promise<boolean> | null = null;
 let liveDepthFailed = false;
+let liveDetectLoadingPromise: Promise<boolean> | null = null;
+let liveDetectFailed = false;
 
 async function pickRemoteHost(mirror: ScanSettings['mirror']): Promise<string> {
   if (mirror === 'hf-mirror') return 'https://hf-mirror.com/';
-  // Default directly to huggingface.co to avoid browser CORS errors from hf-mirror.com
+  if (mirror === 'huggingface') return 'https://huggingface.co/';
+  // Default 'auto': route through same-origin Cloudflare Edge /api/hf/ proxy (CORS-free, cached, hf-mirror fallback)
+  if (typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol)) {
+    return `${window.location.origin}/api/hf/`;
+  }
   return 'https://huggingface.co/';
+}
+
+async function createDepthPipelineFast(transformers: any): Promise<any> {
+  const hasWebGpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
+  if (hasWebGpu) {
+    try {
+      const adapter = await (navigator as any).gpu?.requestAdapter?.();
+      if (adapter) {
+        return await transformers.pipeline('depth-estimation', 'onnx-community/depth-anything-v2-small', {
+          device: 'webgpu',
+          dtype: 'fp16',
+        });
+      }
+    } catch {
+      // fall through to fast q8 WASM
+    }
+  }
+  try {
+    return await transformers.pipeline('depth-estimation', 'onnx-community/depth-anything-v2-small', {
+      dtype: 'q8',
+    });
+  } catch {
+    return await transformers.pipeline('depth-estimation', 'onnx-community/depth-anything-v2-small');
+  }
 }
 
 export function isLiveDepthModelReady(): boolean {
   return Boolean(cachedDepthPipe);
 }
 
+export function isLiveDetectModelReady(): boolean {
+  return Boolean(cachedDetectPipe);
+}
+
 /**
- * Non-blocking singleton loader for `onnx-community/depth-anything-v2-small` (q8).
- * Safe to fire-and-forget from LiveRoomMapper so live scanning upgrades automatically once ready.
+ * Non-blocking singleton loader for `onnx-community/depth-anything-v2-small` (WebGPU fp16 / WASM q8)
+ * via same-origin `/api/hf/` Cloudflare edge-cached proxy.
  */
 export function ensureLiveDepthModel(settings: ScanSettings): Promise<boolean> {
   if (settings.mode !== 'ai_hybrid') return Promise.resolve(false);
@@ -698,18 +766,7 @@ export function ensureLiveDepthModel(settings: ScanSettings): Promise<boolean> {
       transformers.env.remoteHost = host;
       cachedHostUsed = host;
 
-      try {
-        cachedDepthPipe = await transformers.pipeline(
-          'depth-estimation',
-          'onnx-community/depth-anything-v2-small',
-          { dtype: 'q8' }
-        );
-      } catch {
-        cachedDepthPipe = await transformers.pipeline(
-          'depth-estimation',
-          'onnx-community/depth-anything-v2-small'
-        );
-      }
+      cachedDepthPipe = await createDepthPipelineFast(transformers);
       return Boolean(cachedDepthPipe);
     } catch (err) {
       console.warn('Background Depth Anything V2 load skipped:', err);
@@ -721,6 +778,84 @@ export function ensureLiveDepthModel(settings: ScanSettings): Promise<boolean> {
   })();
 
   return liveDepthLoadingPromise;
+}
+
+/**
+ * Non-blocking singleton loader for on-device `Xenova/yolos-tiny` object detector.
+ * Invoked lazily when Cloud VLM is disabled, offline, or hits its daily free allocation.
+ */
+export function ensureLiveDetectModel(settings: ScanSettings): Promise<boolean> {
+  if (cachedDetectPipe) return Promise.resolve(true);
+  if (liveDetectFailed) return Promise.resolve(false);
+  if (liveDetectLoadingPromise) return liveDetectLoadingPromise;
+
+  liveDetectLoadingPromise = (async () => {
+    try {
+      const transformers = await import('@huggingface/transformers');
+      const host = await pickRemoteHost(settings.mirror);
+      transformers.env.allowLocalModels = false;
+      transformers.env.useBrowserCache = true;
+      transformers.env.remoteHost = host;
+      cachedHostUsed = host;
+
+      cachedDetectPipe = await transformers.pipeline('object-detection', 'Xenova/yolos-tiny');
+      return Boolean(cachedDetectPipe);
+    } catch (err) {
+      console.warn('Background YOLOS-Tiny load skipped:', err);
+      liveDetectFailed = true;
+      return false;
+    } finally {
+      liveDetectLoadingPromise = null;
+    }
+  })();
+
+  return liveDetectLoadingPromise;
+}
+
+/**
+ * Runs on-device YOLOS-Tiny detection on a live camera canvas when Cloud VLM is unavailable.
+ */
+export async function detectLocalAiObjects(
+  canvas: HTMLCanvasElement,
+  frameIdx: number
+): Promise<Detection2D[]> {
+  if (!cachedDetectPipe) return [];
+  try {
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+    const rawDets = await cachedDetectPipe(dataUrl, { threshold: 0.36, percentage: true });
+    if (!Array.isArray(rawDets)) return [];
+
+    return rawDets
+      .filter((d: any) => d?.label && d.label !== 'person' && d?.box)
+      .slice(0, 8)
+      .map((d: any, idx: number) => {
+        const { xmin, ymin, xmax, ymax } = d.box;
+        const norm = xmax > 1.5 || ymax > 1.5;
+        const bx = norm ? xmin / Math.max(1, canvas.width) : xmin;
+        const by = norm ? ymin / Math.max(1, canvas.height) : ymin;
+        const bw = norm ? (xmax - xmin) / Math.max(1, canvas.width) : xmax - xmin;
+        const bh = norm ? (ymax - ymin) / Math.max(1, canvas.height) : ymax - ymin;
+        const box: BoundingBox2D = {
+          x: clamp(bx, 0, 0.94),
+          y: clamp(by, 0, 0.94),
+          w: clamp(bw, 0.04, 1 - clamp(bx, 0, 0.94)),
+          h: clamp(bh, 0.04, 1 - clamp(by, 0, 0.94)),
+        };
+        const mapped = mapLabel(String(d.label));
+        return {
+          id: `yolos-${frameIdx}-${idx}`,
+          label: String(d.label),
+          zhName: mapped.zh,
+          category: mapped.category,
+          score: Number(d.score || 0.55),
+          box,
+          cropDataUrl: cropBoxFromCanvas(canvas, box),
+        };
+      });
+  } catch (err) {
+    console.warn('Local YOLOS live inference failed:', err);
+    return [];
+  }
 }
 
 /**
@@ -847,20 +982,9 @@ async function loadAiPipelines(
       onProgress?.({
         stage: 'loading_models',
         percent: 22,
-        message: '正在加载单目深度模型 Depth Anything V2（首次约 25MB，之后本地缓存）...',
+        message: '正在通过边缘加速加载 Depth Anything V2 深度模型（首次约 25MB，之后本地缓存）...',
       });
-      try {
-        cachedDepthPipe = await transformers.pipeline(
-          'depth-estimation',
-          'onnx-community/depth-anything-v2-small',
-          { dtype: 'q8' }
-        );
-      } catch {
-        cachedDepthPipe = await transformers.pipeline(
-          'depth-estimation',
-          'onnx-community/depth-anything-v2-small'
-        );
-      }
+      cachedDepthPipe = await createDepthPipelineFast(transformers);
     }
 
     // Skip slow local YOLOS-Tiny when Cloud VLM is enabled — cuts batch latency by >60s!

@@ -6,6 +6,7 @@ import type {
   LiveMapperUpdate,
   LiveVlmOverlayItem,
   ObjectCategory,
+  PointCloudData,
   RoomScanResult,
   RoomStructure,
   ScanKeyframeSummary,
@@ -15,12 +16,16 @@ import { VoxelPointCloud } from './voxelCloud';
 import {
   buildPlanarDfmMetricDepth,
   computeDepthEdgeMask,
+  computeFrameSharpness,
   cropBoxFromCanvas,
   detectForegroundClustersFromDepth,
+  detectLocalAiObjects,
   ensureLiveDepthModel,
+  ensureLiveDetectModel,
   estimateAiDepthMap,
   estimateOpticalFlowBetweenFrames,
   isLiveDepthModelReady,
+  isLiveDetectModelReady,
   toGrayscale,
 } from './visionAI';
 import {
@@ -32,23 +37,31 @@ import {
   isIgnoredArchitecturalFeature,
   isTabletopCategory,
   isValidObjectCategory,
+  isWallMountedObject,
   mergeFittedObjectIncremental,
   normalizeObjectCategoryAndSize,
   parseVlmSpatialHints,
+  projectWorldPointToScreen,
   refineRoomLayout,
+  sampleObjectForegroundStats,
   unprojectPoint,
 } from './roomFitter';
 
 const VOXEL_SIZE_M = 0.045;
-const MAX_VOXELS = 52000;
+const MAX_VOXELS = 56000;
 const MAX_KEYFRAMES = 24;
-const MAX_TRAJECTORY = 240;
+const MAX_TRAJECTORY = 260;
 const COVERAGE_BINS = 24; // 15° per bin across 360°
-const VLM_INTERVAL_MS = 3000;
-const AI_DEPTH_INTERVAL_MS = 280;
+const VLM_INTERVAL_MS = 3800;
+const VLM_FAST_PAN_MS = 2100;
+const VLM_PAN_TRIGGER_RAD = (32 * Math.PI) / 180;
+const AI_DEPTH_INTERVAL_MS = 1150;
+const AI_DEPTH_MIN_YAW_RAD = (8 * Math.PI) / 180;
+const LOCAL_AI_DETECT_INTERVAL_MS = 1900;
+const POINT_EMIT_INTERVAL_MS = 220;
 const CAMERA_FOV_DEG = 66;
 const CAMERA_HEIGHT_M = 1.35;
-const STALE_OVERLAY_YAW_RAD = (22 * Math.PI) / 180;
+const STALE_OVERLAY_YAW_RAD = (24 * Math.PI) / 180;
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -72,15 +85,28 @@ interface VlmFrameSnapshot {
   depthMap: Float32Array;
   depthWidth: number;
   depthHeight: number;
+  rgba: Uint8ClampedArray;
+  rgbW: number;
+  rgbH: number;
   aspect: number;
   frameBase64: string;
   cropCanvas: HTMLCanvasElement;
+  sentAtMs: number;
+}
+
+interface ProvisionalCandidate {
+  obj: FittedObject3D;
+  seenCount: number;
+  lastSeenAt: number;
 }
 
 /**
- * Real-time incremental 3D room mapper with 3D voxel-grid fusion, flying-pixel edge rejection,
- * background Depth Anything V2 calibration (with planar DfM fallback), peak-histogram wall fitting,
- * and throttled Cloud VLM spatial/semantic recognition.
+ * High-FPS Real-time incremental 3D room mapper with:
+ * - 3D spatial voxel fusion + flying-pixel edge rejection
+ * - Background Depth Anything V2 (via edge-cached /api/hf proxy + WebGPU/q8) with planar DfM fallback
+ * - Motion-blur gated crisp 512px Cloud VLM pipeline with multi-frame confirmation
+ * - Real foreground RGB color & local 3D micro-voxel extraction per detected object
+ * - Continuous 3D-to-2D AR bounding-box projection tracking across camera motion
  */
 export class LiveRoomMapper {
   private settings: ScanSettings;
@@ -90,22 +116,37 @@ export class LiveRoomMapper {
   private generation = 0;
   private ingesting = false;
 
-  // 3D spatial voxel fusion grid (replaces overlapping raw point piles)
+  // 3D spatial voxel fusion grid
   private voxelCloud = new VoxelPointCloud(VOXEL_SIZE_M, MAX_VOXELS);
-  private lastExportedCount = 0;
+  private cachedPointCloud: PointCloudData = {
+    positions: new Float32Array(0),
+    colors: new Float32Array(0),
+    frameIndices: new Uint16Array(0),
+    count: 0,
+  };
+  private lastPointExportAt = 0;
+  private pointCloudDirty = true;
 
-  // Depth engine state (auto-upgrades from dfm_planar -> ai_depth cleanly without double-shell mixing)
+  // Depth engine state
   private depthEngine: 'ai_depth' | 'dfm_planar' = 'dfm_planar';
   private switchedToAiDepth = false;
   private aiDepthInFlight = false;
   private lastAiDepthAt = 0;
+  private lastAiDepthYaw = 0;
+
+  // Local AI detection fallback state (runs automatically if Cloud VLM is disabled or quota-limited)
+  private localDetectInFlight = false;
+  private lastLocalDetectAt = 0;
 
   // Live scene state
   private trajectory: CameraPose[] = [];
   private keyframes: ScanKeyframeSummary[] = [];
   private objects: FittedObject3D[] = [];
-  private overlays: LiveVlmOverlayItem[] = [];
+  private provisional: ProvisionalCandidate[] = [];
+  private rawVlmOverlays: LiveVlmOverlayItem[] = [];
   private lastOverlayYaw = 0;
+  private lastOverlayAt = 0;
+  private lastAspect = 4 / 3;
   private structure: RoomStructure = createDefaultRoomStructure();
   private vlmRoomHint: { width?: number; depth?: number } = {};
   private roomType = '室内房间';
@@ -133,12 +174,14 @@ export class LiveRoomMapper {
   private lastKeyframeYaw = 0;
   private lastFrameTimestamp = 0;
   private fps = 0;
+  private lastSharpness = 100;
 
   // Pose & sensor fusion state
   private yaw = 0;
   private pitch = -0.09;
   private posX = 0;
   private posZ = 0;
+  private prevYawForBlur = 0;
 
   private hasGyro = false;
   private gyroOriginYaw: number | null = null;
@@ -159,7 +202,10 @@ export class LiveRoomMapper {
   private vlmCalls = 0;
   private vlmStatus: LiveMapperStats['vlmStatus'] = 'idle';
   private vlmLastError: string | undefined = undefined;
+  private vlmLatencyMs: number | undefined = undefined;
+  private vlmQuotaExhausted = false;
   private lastVlmTriggerAt = 0;
+  private lastVlmYaw = 0;
   private lastDepthMap: Float32Array | null = null;
   private lastDepthW = 0;
   private lastDepthH = 0;
@@ -170,12 +216,12 @@ export class LiveRoomMapper {
     this.onUpdate = onUpdate;
     if (this.settings.mode === 'ai_hybrid') {
       void ensureLiveDepthModel(this.settings);
+      if (!this.canCallCloudVlm()) {
+        void ensureLiveDetectModel(this.settings);
+      }
     }
   }
 
-  /**
-   * Smoothly ingests gyroscope orientation in radians (yaw=0 looks along -Z).
-   */
   public updateOrientation(yawRad: number, pitchRad: number): void {
     if (!Number.isFinite(yawRad) || !Number.isFinite(pitchRad)) return;
     const clampedPitch = clamp(pitchRad, -0.65, 0.55);
@@ -187,17 +233,14 @@ export class LiveRoomMapper {
     } else {
       const relYaw = wrapAngle(yawRad - this.gyroOriginYaw);
       const delta = wrapAngle(relYaw - this.gyroYaw);
-      this.gyroYaw = wrapAngle(this.gyroYaw + delta * 0.35);
-      this.gyroPitch = this.gyroPitch * 0.65 + clampedPitch * 0.35;
+      this.gyroYaw = wrapAngle(this.gyroYaw + delta * 0.42);
+      this.gyroPitch = this.gyroPitch * 0.58 + clampedPitch * 0.42;
     }
 
     this.hasGyro = true;
     this.lastGyroAt = nowMs();
   }
 
-  /**
-   * Optional gentle translation cue from linear accelerometer (heavily damped).
-   */
   public updateMotion(ax: number, _ay: number, az: number, dtSec: number): void {
     if (!Number.isFinite(ax) || !Number.isFinite(az) || !Number.isFinite(dtSec)) return;
     const dt = clamp(dtSec, 0.005, 0.25);
@@ -218,10 +261,6 @@ export class LiveRoomMapper {
     this.motionOffsetZ = clamp(this.motionOffsetZ + worldVz * dt, -2.2, 2.2);
   }
 
-  /**
-   * Processes one live camera frame: tracks pose, computes planar DfM or calibrated AI depth,
-   * rejects flying-pixel edges, fuses points into 3D voxel grid, fits walls, and dispatches VLM.
-   */
   public async ingestFrame(source: HTMLVideoElement | HTMLCanvasElement): Promise<void> {
     if (this.ingesting || typeof document === 'undefined') return;
 
@@ -237,18 +276,19 @@ export class LiveRoomMapper {
     const now = nowMs();
 
     try {
+      const dtMs = this.lastFrameTimestamp > 0 ? Math.max(16, now - this.lastFrameTimestamp) : 120;
       if (this.lastFrameTimestamp > 0) {
-        const dtMs = Math.max(16, now - this.lastFrameTimestamp);
         const instFps = 1000 / dtMs;
-        this.fps = this.fps === 0 ? instFps : this.fps * 0.75 + instFps * 0.25;
+        this.fps = this.fps === 0 ? instFps : this.fps * 0.72 + instFps * 0.28;
       }
       this.lastFrameTimestamp = now;
 
       const aspect = srcW / Math.max(1, srcH);
+      this.lastAspect = aspect;
       const workW = aspect >= 1 ? 240 : Math.max(135, Math.round(240 * aspect));
       const workH = aspect >= 1 ? Math.max(135, Math.round(240 / aspect)) : 240;
-      const flowW = aspect >= 1 ? 160 : 120;
-      const flowH = aspect >= 1 ? 120 : 160;
+      const flowW = aspect >= 1 ? 144 : 108;
+      const flowH = aspect >= 1 ? 108 : 144;
 
       const workCtx = this.ensureWorkCanvas(workW, workH);
       const flowCtx = this.ensureFlowCanvas(flowW, flowH);
@@ -259,6 +299,7 @@ export class LiveRoomMapper {
 
       const flowRgba = flowCtx.getImageData(0, 0, flowW, flowH).data;
       const currGray = toGrayscale(flowRgba, flowW, flowH);
+      this.lastSharpness = computeFrameSharpness(currGray, flowW, flowH);
 
       if (this.prevFlowW !== flowW || this.prevFlowH !== flowH) {
         this.prevGray = null;
@@ -266,7 +307,7 @@ export class LiveRoomMapper {
         this.prevFlowH = flowH;
       }
 
-      // 1. Optical flow between consecutive frames
+      // 1. Fast optical flow between consecutive frames
       let medianDx = 0;
       let medianDy = 0;
       let flowMagMap: Float32Array;
@@ -281,6 +322,7 @@ export class LiveRoomMapper {
       this.prevGray = currGray;
 
       // 2. Update camera orientation (gyro primary, optical flow fallback)
+      const prevYaw = this.yaw;
       const gyroActive = this.hasGyro && now - this.lastGyroAt < 2500;
       if (gyroActive) {
         this.yaw = this.gyroYaw;
@@ -294,6 +336,8 @@ export class LiveRoomMapper {
         this.yaw = wrapAngle(this.yaw + dyaw);
         this.pitch = clamp(this.pitch * 0.88 + dpitch, -0.5, 0.4);
       }
+      const angularSpeed = Math.abs(wrapAngle(this.yaw - prevYaw)) / Math.max(0.05, dtMs / 1000);
+      this.prevYawForBlur = angularSpeed;
 
       // Update camera position
       const flowMag = Math.hypot(medianDx, medianDy);
@@ -315,12 +359,12 @@ export class LiveRoomMapper {
         this.posZ = clamp(-Math.cos(this.yaw) * 0.16 + this.motionOffsetZ * 0.35, -1.8, 1.8);
       }
 
-      // Clear stale 2D VLM bounding boxes once camera pans > 22° away from that frame
       if (
-        this.overlays.length > 0 &&
-        Math.abs(wrapAngle(this.yaw - this.lastOverlayYaw)) > STALE_OVERLAY_YAW_RAD
+        this.rawVlmOverlays.length > 0 &&
+        (Math.abs(wrapAngle(this.yaw - this.lastOverlayYaw)) > STALE_OVERLAY_YAW_RAD ||
+          now - this.lastOverlayAt > 5500)
       ) {
-        this.overlays = [];
+        this.rawVlmOverlays = [];
       }
 
       // 3. Static-frame check
@@ -328,7 +372,7 @@ export class LiveRoomMapper {
       const dPitch = Math.abs(this.pitch - this.lastAcceptedPitch);
       const dPos = Math.hypot(this.posX - this.lastAcceptedPosX, this.posZ - this.lastAcceptedPosZ);
       const isStatic =
-        this.acceptedFrames >= 2 && dYaw < 0.032 && dPitch < 0.032 && dPos < 0.045 && flowMag < 1.4;
+        this.acceptedFrames >= 2 && dYaw < 0.024 && dPitch < 0.024 && dPos < 0.04 && flowMag < 1.2;
 
       const pose: CameraPose = {
         frameIndex: this.acceptedFrames,
@@ -339,7 +383,6 @@ export class LiveRoomMapper {
         fovDeg: CAMERA_FOV_DEG,
       };
 
-      // Build planar-corrected metric depth aligned to the EXACT updated camera pose
       const depthMap = buildPlanarDfmMetricDepth(
         currGray,
         flowMagMap,
@@ -363,8 +406,8 @@ export class LiveRoomMapper {
       this.lastPose = pose;
 
       if (isStatic) {
-        this.maybeTriggerVlm(now, source, aspect);
-        this.emitUpdate();
+        this.maybeTriggerVlm(now, source, aspect, flowRgba, flowW, flowH);
+        this.emitUpdate(false);
         return;
       }
 
@@ -379,13 +422,16 @@ export class LiveRoomMapper {
       this.markYawCoverage(this.yaw);
       this.appendTrajectoryPose(pose);
 
-      // Continuous scale-matched fusion: NEVER wipe voxels mid-scan or leave angular holes!
-      // When Depth Anything V2 is ready, run dense AI keyframes (stride=1) AND keep filling
-      // intermediate frames with planar DfM matched to the live fitted room structure.
       const aiReady = this.settings.mode === 'ai_hybrid' && isLiveDepthModelReady();
       if (aiReady) {
         this.depthEngine = 'ai_depth';
-        if (!this.aiDepthInFlight && now - this.lastAiDepthAt >= AI_DEPTH_INTERVAL_MS) {
+        const aiYawMoved = Math.abs(wrapAngle(this.yaw - this.lastAiDepthYaw)) >= AI_DEPTH_MIN_YAW_RAD;
+        const aiElapsed = now - this.lastAiDepthAt;
+        const shouldRunAiDepth =
+          !this.aiDepthInFlight &&
+          (!this.switchedToAiDepth ||
+            (aiElapsed >= AI_DEPTH_INTERVAL_MS && (aiYawMoved || aiElapsed >= 2400)));
+        if (shouldRunAiDepth) {
           this.triggerAsyncAiDepth(this.workCanvas, pose, aspect, frameIdx);
         } else {
           this.fuseDepthIntoVoxels(depthMap, flowRgba, flowW, flowH, pose, aspect, frameIdx, 0.85, 2);
@@ -397,26 +443,38 @@ export class LiveRoomMapper {
 
       this.maybeCaptureKeyframe(frameIdx, this.yaw);
 
-      // Incrementally adapt Manhattan room walls via upper-wall peak-histogram fitting
-      if (this.acceptedFrames <= 10 || this.acceptedFrames % 2 === 0) {
+      if (this.acceptedFrames <= 10 || this.acceptedFrames % 3 === 0) {
         this.refitLiveStructure();
       }
 
-      // 5. Fallback heuristic objects when Cloud VLM is disabled/offline or hasn't answered yet
+      // 5. Fallback local AI (YOLOS) or heuristic objects when Cloud VLM is disabled, quota-exhausted, or failing
       const canCallVlm = this.canCallCloudVlm();
-      const shouldRunFallback =
-        (!canCallVlm && this.acceptedFrames % 5 === 1) ||
-        (this.vlmStatus === 'error' && this.objects.length < 4 && this.acceptedFrames % 6 === 0);
+      const needLocalDetect = !canCallVlm || this.vlmQuotaExhausted || this.vlmStatus === 'error';
 
-      if (shouldRunFallback && this.workCanvas) {
-        this.runFallbackDepthDetections(this.workCanvas, depthMap, flowW, flowH, pose, aspect, frameIdx);
+      if (needLocalDetect && this.workCanvas) {
+        if (isLiveDetectModelReady()) {
+          if (!this.localDetectInFlight && now - this.lastLocalDetectAt >= LOCAL_AI_DETECT_INTERVAL_MS) {
+            this.triggerAsyncLocalDetect(this.workCanvas, depthMap, flowRgba, flowW, flowH, pose, aspect, frameIdx);
+          }
+        } else {
+          void ensureLiveDetectModel(this.settings);
+          const shouldRunHeuristic =
+            (!canCallVlm && this.acceptedFrames % 5 === 1) ||
+            ((this.vlmQuotaExhausted || this.vlmStatus === 'error') &&
+              this.objects.length < 4 &&
+              this.acceptedFrames % 6 === 0);
+          if (shouldRunHeuristic) {
+            this.runFallbackDepthDetections(this.workCanvas, depthMap, flowRgba, flowW, flowH, pose, aspect, frameIdx);
+          }
+        }
       }
 
-      // 6. Throttled non-blocking Cloud VLM live semantic & spatial recognition
-      this.maybeTriggerVlm(now, source, aspect);
+      // 6. Fast non-blocking Cloud VLM recognition (with blur gate)
+      this.maybeTriggerVlm(now, source, aspect, flowRgba, flowW, flowH);
 
-      // 7. Emit fresh snapshot
-      this.emitUpdate();
+      // 7. Emit fresh snapshot (point cloud throttled for zero-GC mobile FPS, AR overlays instant!)
+      const shouldRefreshPoints = now - this.lastPointExportAt >= POINT_EMIT_INTERVAL_MS;
+      this.emitUpdate(shouldRefreshPoints);
     } finally {
       this.ingesting = false;
     }
@@ -429,12 +487,14 @@ export class LiveRoomMapper {
     frameIdx: number
   ): void {
     const gen = this.generation;
+    const snapW = Math.min(208, workCanvas.width);
+    const snapH = Math.max(112, Math.round((snapW * workCanvas.height) / Math.max(1, workCanvas.width)));
     const snapCanvas = document.createElement('canvas');
-    snapCanvas.width = workCanvas.width;
-    snapCanvas.height = workCanvas.height;
+    snapCanvas.width = snapW;
+    snapCanvas.height = snapH;
     const sctx = snapCanvas.getContext('2d');
     if (!sctx) return;
-    sctx.drawImage(workCanvas, 0, 0);
+    sctx.drawImage(workCanvas, 0, 0, snapW, snapH);
 
     const poseCopy: CameraPose = {
       ...pose,
@@ -443,6 +503,7 @@ export class LiveRoomMapper {
 
     this.aiDepthInFlight = true;
     this.lastAiDepthAt = nowMs();
+    this.lastAiDepthYaw = pose.yaw;
 
     void (async () => {
       try {
@@ -459,7 +520,6 @@ export class LiveRoomMapper {
         this.lastDepthW = res.width;
         this.lastDepthH = res.height;
 
-        // Dense stride=1 & higher weight (2.2) so calibrated AI depth paints crisp solid surfaces
         this.fuseDepthIntoVoxels(
           res.depthMap,
           rgba,
@@ -472,10 +532,133 @@ export class LiveRoomMapper {
           1
         );
         this.refitLiveStructure();
-        this.emitUpdate();
+        this.emitUpdate(true);
       } finally {
         if (gen === this.generation) {
           this.aiDepthInFlight = false;
+        }
+      }
+    })();
+  }
+
+  private triggerAsyncLocalDetect(
+    workCanvas: HTMLCanvasElement,
+    depthMap: Float32Array,
+    rgba: Uint8ClampedArray,
+    dw: number,
+    dh: number,
+    pose: CameraPose,
+    aspect: number,
+    frameIdx: number
+  ): void {
+    const gen = this.generation;
+    const snapCanvas = document.createElement('canvas');
+    snapCanvas.width = workCanvas.width;
+    snapCanvas.height = workCanvas.height;
+    const sctx = snapCanvas.getContext('2d');
+    if (!sctx) return;
+    sctx.drawImage(workCanvas, 0, 0);
+
+    const poseCopy: CameraPose = {
+      ...pose,
+      position: [...pose.position] as [number, number, number],
+    };
+    const depthCopy = new Float32Array(depthMap);
+    const rgbaCopy = new Uint8ClampedArray(rgba);
+
+    this.localDetectInFlight = true;
+    this.lastLocalDetectAt = nowMs();
+
+    void (async () => {
+      try {
+        const dets = await detectLocalAiObjects(snapCanvas, frameIdx);
+        if (gen !== this.generation || dets.length === 0) return;
+
+        const fovRad = (poseCopy.fovDeg * Math.PI) / 180;
+        const tanHalfY = Math.tan(fovRad / 2);
+        const tanHalfX = tanHalfY * aspect;
+        const now = nowMs();
+        const nextOverlays: LiveVlmOverlayItem[] = [];
+
+        for (const det of dets.slice(0, 6)) {
+          const cx = det.box.x + det.box.w * 0.5;
+          const cy = det.box.y + det.box.h * 0.52;
+          const fg = sampleObjectForegroundStats(
+            depthCopy,
+            dw,
+            dh,
+            rgbaCopy,
+            dw,
+            dh,
+            det.box,
+            poseCopy,
+            aspect
+          );
+          const d = fg.depthM;
+          const [ox, , oz] = unprojectPoint(cx, cy, d, poseCopy, aspect);
+          const def = DEFAULT_DIMS[det.category];
+          const boxW = clamp(det.box.w * 2 * tanHalfX * d, def[0] * 0.62, def[0] * 1.38);
+          const boxH = clamp(det.box.h * 2 * tanHalfY * d, def[1] * 0.62, def[1] * 1.35);
+          const tabletop = isTabletopCategory(det.category);
+          const conf = clamp(det.score, 0.58, 0.92);
+
+          const fitted = normalizeObjectCategoryAndSize({
+            id: `local-${frameIdx}-${det.id}`,
+            name: det.zhName,
+            rawLabel: det.label,
+            category: det.category,
+            confidence: Number(conf.toFixed(2)),
+            position: [Number(ox.toFixed(2)), tabletop ? 0.75 : 0, Number(oz.toFixed(2))],
+            size: [
+              Number((0.55 * def[0] + 0.45 * (fg.measuredWidthM ?? boxW)).toFixed(2)),
+              Number((0.58 * def[1] + 0.42 * (fg.measuredHeightM ?? boxH)).toFixed(2)),
+              Number((0.68 * def[2] + 0.32 * (fg.measuredDepthM ?? def[2])).toFixed(2)),
+            ],
+            rotationY: Math.round((poseCopy.yaw + Math.PI) / (Math.PI / 2)) * (Math.PI / 2),
+            frameFirstSeen: frameIdx,
+            thumbnailUrl: det.cropDataUrl,
+            supportSurface: tabletop ? 'tabletop' : 'floor',
+            distanceM: Number(d.toFixed(2)),
+            primaryColor: fg.primaryColor,
+            accentColor: fg.accentColor,
+            voxelPoints: fg.voxelPoints.length >= 6 ? fg.voxelPoints : undefined,
+            observations: 1,
+            confirmed: conf >= 0.65,
+          });
+
+          const confirmed = this.promoteOrStoreProvisional(fitted, now);
+          nextOverlays.push({
+            id: fitted.id,
+            name: fitted.name,
+            category: fitted.category,
+            x: det.box.x,
+            y: det.box.y,
+            w: det.box.w,
+            h: det.box.h,
+            confidence: fitted.confidence,
+            distanceM: Number(d.toFixed(1)),
+            confirmed,
+            tracked: false,
+          });
+
+          if (confirmed) {
+            this.objects = this.objects.filter((existing) => {
+              if (existing.rawLabel !== 'dfm_fallback') return true;
+              return Math.hypot(existing.position[0] - ox, existing.position[2] - oz) > 0.95;
+            });
+            this.objects = mergeFittedObjectIncremental(this.objects, fitted, this.structure, 24);
+          }
+        }
+
+        if (nextOverlays.length > 0 && Math.abs(wrapAngle(this.yaw - poseCopy.yaw)) <= STALE_OVERLAY_YAW_RAD) {
+          this.rawVlmOverlays = nextOverlays;
+          this.lastOverlayYaw = poseCopy.yaw;
+          this.lastOverlayAt = now;
+        }
+        this.emitUpdate(false);
+      } finally {
+        if (gen === this.generation) {
+          this.localDetectInFlight = false;
         }
       }
     })();
@@ -500,14 +683,100 @@ export class LiveRoomMapper {
   }
 
   /**
-   * Returns a fresh snapshot of the current live scan (stable `id` per session so
-   * DualViewport3D preserves the user's OrbitControls camera).
+   * Continuously projects confirmed 3D objects into the current live camera view
+   * so 2D bounding boxes, names, and real-time distances move smoothly at full frame rate!
    */
-  public getCurrentScan(): RoomScanResult {
-    const pointCloud = this.voxelCloud.toPointCloudData(1);
-    this.lastExportedCount = pointCloud.count;
+  private buildLiveTrackedOverlays(): LiveVlmOverlayItem[] {
+    const pose = this.lastPose;
+    const overlays: LiveVlmOverlayItem[] = [];
+    const coveredNames = new Set<string>();
 
-    const depthLabel = this.depthEngine === 'ai_depth' ? 'AI深度(地平面标定)' : '平面光流DfM';
+    // 1. Live 3D-projected boxes for confirmed objects in the room
+    if (pose && this.objects.length > 0) {
+      const aspect = this.lastAspect || 4 / 3;
+      for (const obj of this.objects) {
+        if (obj.rawLabel === 'dfm_fallback') continue;
+        const [ox, oy, oz] = obj.position;
+        const [sw, sh, sd] = obj.size;
+        const cos = Math.cos(obj.rotationY);
+        const sin = Math.sin(obj.rotationY);
+        const hw = sw * 0.5;
+        const hd = sd * 0.5;
+
+        const centerProj = projectWorldPointToScreen(ox, oy + sh * 0.5, oz, pose, aspect);
+        if (!centerProj) continue;
+        if (centerProj.u < -0.1 || centerProj.u > 1.1 || centerProj.v < -0.1 || centerProj.v > 1.1) {
+          continue;
+        }
+
+        let minU = Infinity;
+        let maxU = -Infinity;
+        let minV = Infinity;
+        let maxV = -Infinity;
+        let visibleCorners = 0;
+
+        for (const sx of [-hw, hw]) {
+          for (const sy of [0, sh]) {
+            for (const sz of [-hd, hd]) {
+              const wx = ox + sx * cos + sz * sin;
+              const wy = oy + sy;
+              const wz = oz - sx * sin + sz * cos;
+              const p = projectWorldPointToScreen(wx, wy, wz, pose, aspect);
+              if (!p) continue;
+              visibleCorners++;
+              if (p.u < minU) minU = p.u;
+              if (p.u > maxU) maxU = p.u;
+              if (p.v < minV) minV = p.v;
+              if (p.v > maxV) maxV = p.v;
+            }
+          }
+        }
+
+        if (visibleCorners < 4) continue;
+        const x0 = clamp(minU, 0.01, 0.94);
+        const y0 = clamp(minV, 0.01, 0.94);
+        const x1 = clamp(maxU, x0 + 0.05, 0.99);
+        const y1 = clamp(maxV, y0 + 0.05, 0.99);
+        const bw = x1 - x0;
+        const bh = y1 - y0;
+        if (bw < 0.05 || bh < 0.05 || (bw > 0.92 && bh > 0.92)) continue;
+
+        const liveDist = Math.hypot(ox - pose.position[0], oz - pose.position[2]);
+        overlays.push({
+          id: obj.id,
+          name: obj.name,
+          category: obj.category,
+          x: Number(x0.toFixed(3)),
+          y: Number(y0.toFixed(3)),
+          w: Number(bw.toFixed(3)),
+          h: Number(bh.toFixed(3)),
+          confidence: obj.confidence,
+          distanceM: Number(liveDist.toFixed(1)),
+          confirmed: true,
+          tracked: true,
+          note: obj.note,
+        });
+        coveredNames.add(obj.name);
+      }
+    }
+
+    // 2. Include fresh provisional / unprojected VLM detections from current angle
+    for (const raw of this.rawVlmOverlays) {
+      if (coveredNames.has(raw.name)) continue;
+      overlays.push(raw);
+    }
+
+    return overlays.slice(0, 10);
+  }
+
+  public getCurrentScan(refreshPointCloud = true): RoomScanResult {
+    if (refreshPointCloud || this.pointCloudDirty) {
+      this.cachedPointCloud = this.voxelCloud.toPointCloudData(1);
+      this.lastPointExportAt = nowMs();
+      this.pointCloudDirty = false;
+    }
+
+    const depthLabel = this.depthEngine === 'ai_depth' ? 'AI深度(边缘加速)' : '平面光流DfM';
     const modeTag = this.canCallCloudVlm()
       ? this.settings.vlm.provider === 'builtin'
         ? `实时 ${depthLabel} + 3D体素 + 内置云端视觉模型`
@@ -521,7 +790,7 @@ export class LiveRoomMapper {
       roomType: this.roomType,
       summary: this.summary,
       pipelineMode: modeTag,
-      pointCloud,
+      pointCloud: this.cachedPointCloud,
       trajectory: this.trajectory.map((p) => ({
         ...p,
         position: [...p.position] as [number, number, number],
@@ -544,15 +813,11 @@ export class LiveRoomMapper {
     };
   }
 
-  /**
-   * Runs a final full-room alignment pass (peak-histogram walls, Manhattan orientation,
-   * outlier-denoised voxel cloud, wall-snapped & collision-free furniture layout)
-   * and returns a clean `RoomScanResult` ready to save to IndexedDB.
-   */
   public finalize(title?: string): RoomScanResult {
     this.generation++;
     this.vlmInFlight = false;
     this.aiDepthInFlight = false;
+    this.localDetectInFlight = false;
 
     const rawView = this.voxelCloud.getRawPositionsView();
     const { structure, rawFloorY, alignRot, centerX, centerZ } = fitRoomStructureFromPoints(
@@ -604,7 +869,11 @@ export class LiveRoomMapper {
         ...o,
         position: [
           Number(rx.toFixed(2)),
-          o.supportSurface === 'tabletop' ? Math.max(0.55, oy) : 0,
+          o.supportSurface === 'tabletop'
+            ? Math.max(0.55, oy)
+            : o.supportSurface === 'wall'
+              ? oy
+              : 0,
           Number(rz.toFixed(2)),
         ],
         size: [...o.size] as [number, number, number],
@@ -612,9 +881,8 @@ export class LiveRoomMapper {
       };
     });
 
-    const finalObjects = deduplicateFittedObjects(transformedObjects, structure, 24);
+    const finalObjects = deduplicateFittedObjects(transformedObjects, structure, 26);
 
-    // Ensure every finalized object carries a crisp metric distanceM from the camera reference pose
     const refPose = finalTrajectory[finalTrajectory.length - 1]?.position ?? [0, CAMERA_HEIGHT_M, 0];
     for (const obj of finalObjects) {
       if (typeof obj.distanceM !== 'number' || !Number.isFinite(obj.distanceM)) {
@@ -625,9 +893,12 @@ export class LiveRoomMapper {
 
     const finalTitle = title?.trim() || `实时建图 · ${this.roomType}`;
     const finalSummary =
-      this.vlmCalls > 0 && this.summary && !this.summary.startsWith('正在实时扫描')
+      this.vlmCalls > 0 &&
+      this.summary &&
+      !this.summary.startsWith('正在实时扫描') &&
+      !this.summary.startsWith('实时建图中')
         ? this.summary
-        : `估算空间约 ${structure.width}m × ${structure.depth}m × ${structure.height}m，实时采集 ${this.acceptedFrames} 帧、融合 ${pointCloud.count.toLocaleString()} 个体素点云，识别出 ${finalObjects.length} 个室内物体。`;
+        : `估算空间约 ${structure.width}m × ${structure.depth}m × ${structure.height}m，实时采集 ${this.acceptedFrames} 帧、融合 ${pointCloud.count.toLocaleString()} 个体素点云，确认识别 ${finalObjects.length} 个室内物体。`;
 
     const depthLabel = this.depthEngine === 'ai_depth' ? 'AI深度' : '平面光流DfM';
     const modeTag =
@@ -652,9 +923,6 @@ export class LiveRoomMapper {
     };
   }
 
-  /**
-   * Resets all live voxel buffers, trajectory, objects, overlays, stats, and cancels stale requests.
-   */
   public reset(): void {
     this.generation++;
     this.sessionId = `live-${Date.now()}`;
@@ -662,15 +930,27 @@ export class LiveRoomMapper {
     this.switchedToAiDepth = false;
     this.aiDepthInFlight = false;
     this.lastAiDepthAt = 0;
+    this.lastAiDepthYaw = 0;
+    this.localDetectInFlight = false;
+    this.lastLocalDetectAt = 0;
 
     this.voxelCloud.clear();
-    this.lastExportedCount = 0;
+    this.cachedPointCloud = {
+      positions: new Float32Array(0),
+      colors: new Float32Array(0),
+      frameIndices: new Uint16Array(0),
+      count: 0,
+    };
+    this.lastPointExportAt = 0;
+    this.pointCloudDirty = true;
     this.depthEngine = isLiveDepthModelReady() && this.settings.mode === 'ai_hybrid' ? 'ai_depth' : 'dfm_planar';
     this.trajectory = [];
     this.keyframes = [];
     this.objects = [];
-    this.overlays = [];
+    this.provisional = [];
+    this.rawVlmOverlays = [];
     this.lastOverlayYaw = 0;
+    this.lastOverlayAt = 0;
     this.structure = createDefaultRoomStructure();
     this.vlmRoomHint = {};
     this.roomType = '室内房间';
@@ -707,15 +987,21 @@ export class LiveRoomMapper {
     this.vlmCalls = 0;
     this.vlmStatus = 'idle';
     this.vlmLastError = undefined;
+    this.vlmLatencyMs = undefined;
+    this.vlmQuotaExhausted = false;
     this.lastVlmTriggerAt = 0;
+    this.lastVlmYaw = 0;
     this.lastDepthMap = null;
     this.lastPose = null;
 
     if (this.settings.mode === 'ai_hybrid') {
       void ensureLiveDepthModel(this.settings);
+      if (!this.canCallCloudVlm()) {
+        void ensureLiveDetectModel(this.settings);
+      }
     }
 
-    this.emitUpdate();
+    this.emitUpdate(true);
   }
 
   private ensureWorkCanvas(w: number, h: number): CanvasRenderingContext2D | null {
@@ -768,6 +1054,7 @@ export class LiveRoomMapper {
 
   private canCallCloudVlm(): boolean {
     return (
+      !this.vlmQuotaExhausted &&
       this.settings.vlm.enabled &&
       (this.settings.vlm.provider === 'builtin' || Boolean(this.settings.vlm.apiKey.trim()))
     );
@@ -793,10 +1080,6 @@ export class LiveRoomMapper {
     this.trajectory.push(pose);
   }
 
-  /**
-   * Unprojects non-edge depth pixels into the 3D voxel hash grid, skipping top ceiling glare (`v < 0.08`)
-   * and clamping point heights strictly to `[-0.02, 2.65]` so walls and floors stay crisp and clean.
-   */
   private fuseDepthIntoVoxels(
     depthMap: Float32Array,
     rgba: Uint8ClampedArray,
@@ -835,13 +1118,14 @@ export class LiveRoomMapper {
         );
       }
     }
+    this.pointCloudDirty = true;
   }
 
   private maybeCaptureKeyframe(frameIdx: number, yawRad: number): void {
     if (!this.workCanvas) return;
     const yawDiff = Math.abs(wrapAngle(yawRad - this.lastKeyframeYaw));
     const shouldSave =
-      this.keyframes.length === 0 || yawDiff >= 0.26 || frameIdx % 5 === 0;
+      this.keyframes.length === 0 || yawDiff >= 0.26 || frameIdx % 8 === 0;
     if (!shouldSave) return;
 
     this.lastKeyframeYaw = yawRad;
@@ -859,6 +1143,7 @@ export class LiveRoomMapper {
   private runFallbackDepthDetections(
     workCanvas: HTMLCanvasElement,
     depthMap: Float32Array,
+    rgba: Uint8ClampedArray,
     dw: number,
     dh: number,
     pose: CameraPose,
@@ -873,7 +1158,8 @@ export class LiveRoomMapper {
     for (const det of dets.slice(0, 2)) {
       const u = det.box.x + det.box.w * 0.5;
       const v = det.box.y + det.box.h * 0.55;
-      const d = getMedianDepthInBox(depthMap, dw, dh, det.box);
+      const fg = sampleObjectForegroundStats(depthMap, dw, dh, rgba, dw, dh, det.box, pose, aspect);
+      const d = fg.depthM;
       const [ox, , oz] = unprojectPoint(u, v, d, pose, aspect);
       const def = DEFAULT_DIMS[det.category];
       const estW = clamp(det.box.w * 2 * tanHalfX * d, def[0] * 0.6, def[0] * 1.35);
@@ -897,30 +1183,46 @@ export class LiveRoomMapper {
         thumbnailUrl: det.cropDataUrl,
         supportSurface: tabletop ? 'tabletop' : 'floor',
         distanceM: Number(d.toFixed(2)),
+        primaryColor: fg.primaryColor,
+        accentColor: fg.accentColor,
+        voxelPoints: fg.voxelPoints.length >= 6 ? fg.voxelPoints : undefined,
+        observations: 1,
+        confirmed: false,
       };
 
-      this.objects = mergeFittedObjectIncremental(this.objects, candidate, this.structure, 20);
+      this.objects = mergeFittedObjectIncremental(this.objects, candidate, this.structure, 22);
     }
   }
 
   private maybeTriggerVlm(
     now: number,
     source: HTMLVideoElement | HTMLCanvasElement,
-    aspect: number
+    aspect: number,
+    flowRgba: Uint8ClampedArray,
+    flowW: number,
+    flowH: number
   ): void {
     if (!this.canCallCloudVlm() || this.vlmInFlight) return;
     if (!this.lastDepthMap || !this.lastPose || !this.workCanvas) return;
 
     const readyForFirst = this.vlmCalls === 0 && this.lastVlmTriggerAt === 0 && this.acceptedFrames >= 1;
     const elapsed = now - this.lastVlmTriggerAt;
-    if (!readyForFirst && elapsed < VLM_INTERVAL_MS) return;
+    const pannedFar = Math.abs(wrapAngle(this.yaw - this.lastVlmYaw)) >= VLM_PAN_TRIGGER_RAD;
 
-    const vlmW = 384;
-    const vlmH = Math.max(216, Math.min(512, Math.round(vlmW / Math.max(0.5, aspect))));
+    const timeReady = readyForFirst || elapsed >= VLM_INTERVAL_MS || (pannedFar && elapsed >= VLM_FAST_PAN_MS);
+    if (!timeReady) return;
+
+    // Motion-blur rejection: if camera is spinning super fast & blurry, defer 150ms (unless >2.6s overdue)
+    const isBlurrySpin = !readyForFirst && this.prevYawForBlur > 2.2 && this.lastSharpness < 35 && elapsed < 2600;
+    if (isBlurrySpin) return;
+
+    // Crisp 512px JPEG upload (~24-34 KB) dramatically improves VLM accuracy on real rooms
+    const vlmW = 512;
+    const vlmH = Math.max(288, Math.min(640, Math.round(vlmW / Math.max(0.55, aspect))));
     const vlmCtx = this.ensureVlmCanvas(vlmW, vlmH);
     if (!vlmCtx || !this.vlmCanvas) return;
     vlmCtx.drawImage(source, 0, 0, vlmW, vlmH);
-    const frameBase64 = this.vlmCanvas.toDataURL('image/jpeg', 0.72);
+    const frameBase64 = this.vlmCanvas.toDataURL('image/jpeg', 0.78);
 
     const cropCanvas = document.createElement('canvas');
     cropCanvas.width = this.workCanvas.width;
@@ -938,17 +1240,67 @@ export class LiveRoomMapper {
       depthMap: new Float32Array(this.lastDepthMap),
       depthWidth: this.lastDepthW,
       depthHeight: this.lastDepthH,
+      rgba: new Uint8ClampedArray(flowRgba),
+      rgbW: flowW,
+      rgbH: flowH,
       aspect,
       frameBase64,
       cropCanvas,
+      sentAtMs: now,
     };
 
     this.vlmInFlight = true;
     this.lastVlmTriggerAt = now;
+    this.lastVlmYaw = this.yaw;
     this.vlmStatus = 'analyzing';
     this.vlmLastError = undefined;
 
     void this.dispatchLiveVlmRequest(snapshot);
+  }
+
+  private promoteOrStoreProvisional(candidate: FittedObject3D, now: number): boolean {
+    // Expire stale unconfirmed hallucinations older than 18s
+    this.provisional = this.provisional.filter((p) => now - p.lastSeenAt < 18000);
+
+    // High-confidence detections confirm immediately; medium-confidence require 2 consistent views
+    if (candidate.confidence >= 0.76) {
+      candidate.confirmed = true;
+      return true;
+    }
+
+    // Check if matches an existing confirmed object (reinforces it!)
+    const matchesConfirmed = this.objects.some(
+      (o) =>
+        (o.category === candidate.category || o.name === candidate.name) &&
+        Math.hypot(o.position[0] - candidate.position[0], o.position[2] - candidate.position[2]) < 1.35
+    );
+    if (matchesConfirmed) {
+      candidate.confirmed = true;
+      return true;
+    }
+
+    // Check provisional buffer for 2nd sighting
+    const idx = this.provisional.findIndex(
+      (p) =>
+        (p.obj.category === candidate.category || p.obj.name === candidate.name) &&
+        Math.hypot(p.obj.position[0] - candidate.position[0], p.obj.position[2] - candidate.position[2]) < 1.35
+    );
+    if (idx >= 0) {
+      const prev = this.provisional[idx];
+      prev.seenCount++;
+      prev.lastSeenAt = now;
+      if (prev.seenCount >= 2) {
+        this.provisional.splice(idx, 1);
+        candidate.observations = prev.seenCount;
+        candidate.confidence = Number(Math.min(0.95, Math.max(prev.obj.confidence, candidate.confidence) + 0.08).toFixed(2));
+        candidate.confirmed = true;
+        return true;
+      }
+      return false;
+    }
+
+    this.provisional.push({ obj: candidate, seenCount: 1, lastSeenAt: now });
+    return false;
   }
 
   private async dispatchLiveVlmRequest(snap: VlmFrameSnapshot): Promise<void> {
@@ -974,6 +1326,9 @@ export class LiveRoomMapper {
 
       if (snap.generation !== this.generation) return;
 
+      const latency = Math.round(nowMs() - snap.sentAtMs);
+      this.vlmLatencyMs = latency;
+
       if (!resp.ok) {
         const errBody = await resp.json().catch(() => ({}));
         const msg =
@@ -982,12 +1337,24 @@ export class LiveRoomMapper {
             : `识别服务返回 HTTP ${resp.status}`;
         this.vlmStatus = 'error';
         this.vlmLastError = msg;
-        this.emitUpdate();
+        this.emitUpdate(false);
         return;
       }
 
       const data = await resp.json();
       if (snap.generation !== this.generation) return;
+
+      if (data?.quotaExceeded) {
+        this.vlmQuotaExhausted = true;
+        this.vlmStatus = 'ready';
+        this.vlmLastError = undefined;
+        if (typeof data.warning === 'string' && data.warning.trim()) {
+          this.summary = data.warning.trim();
+        }
+        void ensureLiveDetectModel(this.settings);
+        this.emitUpdate(false);
+        return;
+      }
 
       if (typeof data?.roomType === 'string' && data.roomType.trim()) {
         this.roomType = data.roomType.trim();
@@ -1013,11 +1380,12 @@ export class LiveRoomMapper {
       }
 
       const rawItems = Array.isArray(data?.objects) ? data.objects : [];
-      const nextOverlays: LiveVlmOverlayItem[] = [];
+      const nextRawOverlays: LiveVlmOverlayItem[] = [];
 
       const fovRad = (snap.pose.fovDeg * Math.PI) / 180;
       const tanHalfY = Math.tan(fovRad / 2);
       const tanHalfX = tanHalfY * snap.aspect;
+      const now = nowMs();
 
       for (let i = 0; i < rawItems.length && i < 8; i++) {
         const item = rawItems[i];
@@ -1025,27 +1393,42 @@ export class LiveRoomMapper {
         const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '';
         if (!name || isIgnoredArchitecturalFeature(name, String(item.category || ''))) continue;
 
+        const sp = parseVlmSpatialHints(item as Record<string, unknown>);
+        const conf = sp.confidence ?? 0.8;
+        if (conf < 0.58) continue;
+
         const category: ObjectCategory = isValidObjectCategory(item.category)
           ? item.category
           : 'small_item';
         const cx = clamp(Number(item.relativeX) || 0.5, 0.04, 0.96);
         const cy = clamp(Number(item.relativeY) || 0.5, 0.04, 0.96);
-        const bw = clamp(Number(item.relativeW) || 0.22, 0.06, 0.9);
-        const bh = clamp(Number(item.relativeH) || 0.24, 0.06, 0.9);
+        const bw = clamp(Number(item.relativeW) || 0.22, 0.05, 0.9);
+        const bh = clamp(Number(item.relativeH) || 0.22, 0.05, 0.9);
         const bx = clamp(cx - bw / 2, 0.01, Math.max(0.01, 0.99 - bw));
         const by = clamp(cy - bh / 2, 0.01, Math.max(0.01, 0.99 - bh));
         const note = typeof item.note === 'string' && item.note.trim() ? item.note.trim() : undefined;
 
         const box: BoundingBox2D = { x: bx, y: by, w: bw, h: bh };
-        nextOverlays.push({ name, category, x: bx, y: by, w: bw, h: bh, note });
 
-        const sp = parseVlmSpatialHints(item as Record<string, unknown>);
-        const mapD = getMedianDepthInBox(snap.depthMap, snap.depthWidth, snap.depthHeight, box);
-        const mapValid = Number.isFinite(mapD) && mapD >= 0.5 && mapD <= 5.5;
+        // Foreground-clustered RGB-D object sampling (true object distance, real color & local 3D voxels!)
+        const fgSample = sampleObjectForegroundStats(
+          snap.depthMap,
+          snap.depthWidth,
+          snap.depthHeight,
+          snap.rgba,
+          snap.rgbW,
+          snap.rgbH,
+          box,
+          snap.pose,
+          snap.aspect
+        );
+
+        const mapD = fgSample.depthM;
+        const mapValid = Number.isFinite(mapD) && mapD >= 0.45 && mapD <= 5.5;
         const vlmValid = typeof sp.distanceM === 'number';
         const fusedD =
           mapValid && vlmValid
-            ? 0.55 * mapD + 0.45 * (sp.distanceM as number)
+            ? 0.52 * mapD + 0.48 * (sp.distanceM as number)
             : vlmValid
               ? (sp.distanceM as number)
               : mapD;
@@ -1053,14 +1436,21 @@ export class LiveRoomMapper {
         const [ox, , oz] = unprojectPoint(cx, cy, fusedD, snap.pose, snap.aspect);
 
         const def = DEFAULT_DIMS[category];
-        const boxW = clamp(bw * 2 * tanHalfX * fusedD, def[0] * 0.65, def[0] * 1.35);
-        const boxH = clamp(bh * 2 * tanHalfY * fusedD, def[1] * 0.65, def[1] * 1.3);
-        const finalW = sp.estWidthM ? 0.55 * sp.estWidthM + 0.45 * boxW : 0.58 * def[0] + 0.42 * boxW;
-        const finalH = sp.estHeightM ? 0.55 * sp.estHeightM + 0.45 * boxH : 0.65 * def[1] + 0.35 * boxH;
-        const finalD = sp.estDepthM ? 0.55 * sp.estDepthM + 0.45 * def[2] : def[2];
+        const boxW = clamp(bw * 2 * tanHalfX * fusedD, def[0] * 0.62, def[0] * 1.4);
+        const boxH = clamp(bh * 2 * tanHalfY * fusedD, def[1] * 0.62, def[1] * 1.35);
+        const measW = fgSample.measuredWidthM ? 0.5 * fgSample.measuredWidthM + 0.5 * boxW : boxW;
+        const measH = fgSample.measuredHeightM ? 0.5 * fgSample.measuredHeightM + 0.5 * boxH : boxH;
+        const finalW = sp.estWidthM ? 0.52 * sp.estWidthM + 0.48 * measW : 0.55 * def[0] + 0.45 * measW;
+        const finalH = sp.estHeightM ? 0.52 * sp.estHeightM + 0.48 * measH : 0.6 * def[1] + 0.4 * measH;
+        const finalD = sp.estDepthM
+          ? 0.55 * sp.estDepthM + 0.45 * (fgSample.measuredDepthM ?? def[2])
+          : fgSample.measuredDepthM
+            ? 0.65 * def[2] + 0.35 * fgSample.measuredDepthM
+            : def[2];
 
         const isFloorLamp = /落地灯/.test(name);
-        const tabletop = !isFloorLamp && (isTabletopCategory(category) || sp.placement === 'on_surface');
+        const wallMounted = isWallMountedObject(category, name) || sp.placement === 'on_wall';
+        const tabletop = !wallMounted && !isFloorLamp && (isTabletopCategory(category) || sp.placement === 'on_surface');
         const snappedYaw = Math.round((snap.pose.yaw + Math.PI) / (Math.PI / 2)) * (Math.PI / 2);
 
         let thumbnailUrl: string | undefined;
@@ -1070,53 +1460,81 @@ export class LiveRoomMapper {
           thumbnailUrl = undefined;
         }
 
-        this.objects = this.objects.filter((existing) => {
-          if (existing.rawLabel !== 'dfm_fallback') return true;
-          const dist = Math.hypot(existing.position[0] - ox, existing.position[2] - oz);
-          return dist > 0.95;
-        });
+        const primaryColor = fgSample.primaryColor || sp.color;
+        const accentColor =
+          fgSample.accentColor ||
+          (fgSample.primaryColor && sp.color && sp.color !== fgSample.primaryColor ? sp.color : undefined);
 
         const fitted = normalizeObjectCategoryAndSize({
           id: `vlm-${this.vlmCalls + 1}-${i + 1}`,
           name,
           rawLabel: 'vlm_live',
           category,
-          confidence: 0.88,
+          confidence: conf,
           position: [Number(ox.toFixed(2)), tabletop ? 0.75 : 0, Number(oz.toFixed(2))],
           size: [
             Number(clamp(finalW, 0.14, 3.0).toFixed(2)),
             Number(clamp(finalH, 0.14, 2.5).toFixed(2)),
-            Number(clamp(finalD, 0.12, 2.5).toFixed(2)),
+            Number(clamp(finalD, 0.08, 2.5).toFixed(2)),
           ],
           rotationY: snappedYaw,
           frameFirstSeen: snap.frameIdx,
           thumbnailUrl,
           note,
-          supportSurface: tabletop ? 'tabletop' : 'floor',
+          supportSurface: wallMounted ? 'wall' : tabletop ? 'tabletop' : 'floor',
           placement: sp.placement,
           distanceM: Number(clamp(fusedD, 0.4, 6.5).toFixed(2)),
+          primaryColor,
+          accentColor,
+          observations: 1,
+          confirmed: conf >= 0.76,
+          voxelPoints: fgSample.voxelPoints.length >= 6 ? fgSample.voxelPoints : undefined,
         });
 
-        this.objects = mergeFittedObjectIncremental(this.objects, fitted, this.structure, 24);
+        const confirmed = this.promoteOrStoreProvisional(fitted, now);
+
+        nextRawOverlays.push({
+          id: fitted.id,
+          name,
+          category,
+          x: bx,
+          y: by,
+          w: bw,
+          h: bh,
+          confidence: conf,
+          distanceM: Number(fusedD.toFixed(1)),
+          confirmed,
+          tracked: false,
+          note,
+        });
+
+        if (confirmed) {
+          this.objects = this.objects.filter((existing) => {
+            if (existing.rawLabel !== 'dfm_fallback') return true;
+            const dist = Math.hypot(existing.position[0] - ox, existing.position[2] - oz);
+            return dist > 0.95;
+          });
+          this.objects = mergeFittedObjectIncremental(this.objects, fitted, this.structure, 26);
+        }
       }
 
-      // Only show 2D overlays if camera hasn't already turned >22° past this snapshot!
       if (Math.abs(wrapAngle(this.yaw - snap.pose.yaw)) <= STALE_OVERLAY_YAW_RAD) {
-        this.overlays = nextOverlays;
+        this.rawVlmOverlays = nextRawOverlays;
         this.lastOverlayYaw = snap.pose.yaw;
+        this.lastOverlayAt = now;
       } else {
-        this.overlays = [];
+        this.rawVlmOverlays = [];
       }
 
       this.vlmCalls++;
       this.vlmStatus = 'ready';
       this.vlmLastError = undefined;
-      this.emitUpdate();
+      this.emitUpdate(true);
     } catch (err) {
       if (snap.generation !== this.generation) return;
       this.vlmStatus = 'error';
       this.vlmLastError = err instanceof Error ? err.message : '云端识别请求失败';
-      this.emitUpdate();
+      this.emitUpdate(false);
     } finally {
       if (snap.generation === this.generation) {
         this.vlmInFlight = false;
@@ -1131,11 +1549,12 @@ export class LiveRoomMapper {
 
     return {
       frameCount: this.acceptedFrames,
-      pointCount: this.lastExportedCount || this.voxelCloud.size,
+      pointCount: this.cachedPointCloud.count || this.voxelCloud.size,
       objectCount: this.objects.length,
       vlmCalls: this.vlmCalls,
       vlmStatus: this.vlmStatus,
       vlmLastError: this.vlmLastError,
+      vlmLatencyMs: this.vlmLatencyMs,
       yawDeg,
       pitchDeg,
       coveragePct,
@@ -1144,12 +1563,12 @@ export class LiveRoomMapper {
     };
   }
 
-  private emitUpdate(): void {
-    const scan = this.getCurrentScan();
+  private emitUpdate(refreshPointCloud: boolean): void {
+    const scan = this.getCurrentScan(refreshPointCloud);
     this.onUpdate({
       scan,
       stats: this.getStats(),
-      overlays: this.overlays,
+      overlays: this.buildLiveTrackedOverlays(),
     });
   }
 }

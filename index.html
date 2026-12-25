@@ -9,6 +9,10 @@
     <meta name="theme-color" content="#0b0f17" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>RoomMap 3D · 手机单目房间三维扫描与语义建图</title>
+    <link rel="dns-prefetch" href="https://esm.sh" />
+    <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
+    <link rel="preconnect" href="https://esm.sh" crossorigin />
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
     <script type="importmap">
       {
         "imports": {
@@ -23,9 +27,23 @@
         }
       }
     </script>
+    <link rel="modulepreload" href="https://esm.sh/react@19.1.1" crossorigin />
+    <link rel="modulepreload" href="https://esm.sh/react-dom@19.1.1/client" crossorigin />
+    <link rel="modulepreload" href="https://esm.sh/three@0.180.0" crossorigin />
+    <style>
+      html,body{margin:0;padding:0;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif}
+      .boot-splash{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:radial-gradient(circle at 50% 30%,#172554 0%,#0b1120 68%)}
+      .boot-spinner{width:34px;height:34px;border-radius:50%;border:3px solid rgba(56,189,248,.22);border-top-color:#38bdf8;animation:bootspin .8s linear infinite}
+      @keyframes bootspin{to{transform:rotate(360deg)}}
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot-splash">
+        <div class="boot-spinner"></div>
+        <div style="font-size:15px;font-weight:600;letter-spacing:.02em">RoomMap 3D 正在加载 3D 引擎...</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

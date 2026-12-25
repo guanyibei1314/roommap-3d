@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { RoomScanResult } from '../types';
 import {
+  CATEGORY_LABELS_ZH,
   buildArchitecturalFloorGrid,
   buildDimensionRulers,
   buildFloorDistanceLine,
@@ -11,25 +12,32 @@ import {
   buildRoomBoundsWireframe,
   buildScanFrustum,
   buildScannerAvatar,
+  createArchitecturalFloorTexture,
   createContactShadowTexture,
   createPointDiscTexture,
+  createWallAoTexture,
   disposeGroupChildren,
   heightToTurbo,
   liftPointRgb,
   type ExtendedFittedObject,
+  type ModelRenderMode,
 } from './furnitureModels';
 
+export type { ModelRenderMode };
 export type ViewLayoutMode = 'split' | 'pointcloud' | 'whitemodel';
 export type PointColorMode = 'height' | 'rgb';
-export type CameraPreset = 'iso' | 'top' | 'interior';
+export type CameraPreset = 'iso' | 'top' | 'interior' | 'eye';
+
+const LIVE_PC_CAPACITY = 60000;
 
 interface DualViewport3DProps {
   scan: RoomScanResult;
   layoutMode: ViewLayoutMode;
   pointColorMode: PointColorMode;
+  modelRenderMode?: ModelRenderMode;
   syncCameras: boolean;
   showThumbnails: boolean;
-  replayFrame: number; // 0 .. trajectory.length - 1, or -1 for all
+  replayFrame: number;
   selectedObjectId: string | null;
   onSelectObject: (id: string | null) => void;
   measureMode: boolean;
@@ -49,10 +57,75 @@ interface DynamicWallEntry {
   edgeMat: THREE.LineBasicMaterial;
 }
 
+interface WallMountedEntry {
+  normalX: number;
+  normalZ: number;
+  meshGroup: THREE.Group;
+  pinGroup?: THREE.Group;
+}
+
+interface CameraGoal {
+  pos: THREE.Vector3;
+  target: THREE.Vector3;
+}
+
+function attachCutawayShader(
+  mat: THREE.PointsMaterial,
+  cutUniforms: {
+    uCutActive: { value: number };
+    uTopDown: { value: number };
+    uRoomCenter: { value: THREE.Vector2 };
+    uRoomHalf: { value: THREE.Vector2 };
+    uCamDir: { value: THREE.Vector2 };
+    uCutBand: { value: number };
+    uCutHeight: { value: number };
+  }
+) {
+  mat.customProgramCacheKey = () => 'roommap-pc-cutaway-v2';
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, cutUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+uniform float uCutActive;
+uniform float uTopDown;
+uniform vec2 uRoomCenter;
+uniform vec2 uRoomHalf;
+uniform vec2 uCamDir;
+uniform float uCutBand;
+uniform float uCutHeight;`
+      )
+      .replace(
+        '#include <fog_vertex>',
+        `if (uCutActive > 0.5) {
+  vec4 rmWp = modelMatrix * vec4(transformed, 1.0);
+  if (uTopDown > 0.5) {
+    if (rmWp.y > 2.15) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+    }
+  } else if (rmWp.y > uCutHeight) {
+    bool cE = uCamDir.x > 0.14 && rmWp.x > (uRoomCenter.x + uRoomHalf.x - uCutBand);
+    bool cW = uCamDir.x < -0.14 && rmWp.x < (uRoomCenter.x - uRoomHalf.x + uCutBand);
+    bool cS = uCamDir.y > 0.14 && rmWp.z > (uRoomCenter.y + uRoomHalf.y - uCutBand);
+    bool cN = uCamDir.y < -0.14 && rmWp.z < (uRoomCenter.y - uRoomHalf.y + uCutBand);
+    if (cE || cW || cS || cN) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+    }
+  }
+}
+#include <fog_vertex>`
+      );
+  };
+}
+
 export const DualViewport3D: React.FC<DualViewport3DProps> = ({
   scan,
   layoutMode,
   pointColorMode,
+  modelRenderMode = 'realistic',
   syncCameras,
   showThumbnails,
   replayFrame,
@@ -66,6 +139,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
   const wmContainerRef = useRef<HTMLDivElement>(null);
   const prevScanIdRef = useRef<string | null>(null);
   const lastFocusedObjectIdRef = useRef<string | null>(null);
+  const camGoalRef = useRef<CameraGoal | null>(null);
 
   const pcEngineRef = useRef<{
     scene: THREE.Scene;
@@ -74,6 +148,9 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     controls: OrbitControls;
     roomWireGroup: THREE.Group;
     dynamicGroup: THREE.Group;
+    livePoints: THREE.Points;
+    livePosBuf: Float32Array;
+    liveColBuf: Float32Array;
     pointDiscTex: THREE.CanvasTexture;
     cutUniforms: {
       uCutActive: { value: number };
@@ -94,14 +171,20 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     keyLight: THREE.DirectionalLight;
     roomGroup: THREE.Group;
     furnitureGroup: THREE.Group;
+    hybridCloudGroup: THREE.Group;
     avatarGroup: THREE.Group;
     raysGroup: THREE.Group;
     measureGroup: THREE.Group;
     rulersGroup?: THREE.Group;
     heightRulerGroup?: THREE.Group;
     contactShadowTex: THREE.CanvasTexture;
+    floorRealTex: THREE.CanvasTexture;
+    floorClayTex: THREE.CanvasTexture;
+    wallAoTex: THREE.CanvasTexture;
+    pointDiscTex: THREE.CanvasTexture;
     floorMesh?: THREE.Mesh;
     walls: DynamicWallEntry[];
+    wallMounted: WallMountedEntry[];
     roomCenter: [number, number];
     roomHalf: [number, number];
     roomSpan: number;
@@ -127,7 +210,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
   }, []);
 
   const applyCameraPreset = useCallback(
-    (preset: CameraPreset) => {
+    (preset: CameraPreset, instant = false) => {
       const pc = pcEngineRef.current;
       const wm = wmEngineRef.current;
       if (!pc || !wm) return;
@@ -146,22 +229,31 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
         pos.set(cx, (span * 1.48 + 1.1) * Math.min(1.3, boost * 0.96), cz + 0.14);
         target.set(cx, 0.0, cz + 0.12);
       } else if (preset === 'interior') {
-        pos.set(cx + w * 0.25, Math.min(1.48, h * 0.55), cz + d * 0.34);
-        target.set(cx - w * 0.22, 0.86, cz - d * 0.25);
+        pos.set(cx + w * 0.28, Math.min(1.52, h * 0.56), cz + d * 0.36);
+        target.set(cx - w * 0.22, 0.86, cz - d * 0.24);
+      } else if (preset === 'eye') {
+        // Human eye-level walkthrough viewpoint near room entrance corner looking across the whole space
+        pos.set(cx - w * 0.34, 1.45, cz + d * 0.36);
+        target.set(cx + w * 0.18, 0.95, cz - d * 0.28);
       } else {
         const dist = (isLive ? span * 1.02 : span * 1.08) * boost;
         pos.set(cx + dist * 0.92, dist * 0.84 + 0.35, cz + dist * 1.02);
         target.set(cx, 0.72, cz);
       }
 
-      syncingRef.current = true;
-      pc.camera.position.copy(pos);
-      pc.controls.target.copy(target);
-      pc.controls.update();
-      wm.camera.position.copy(pos);
-      wm.controls.target.copy(target);
-      wm.controls.update();
-      syncingRef.current = false;
+      if (instant) {
+        camGoalRef.current = null;
+        syncingRef.current = true;
+        pc.camera.position.copy(pos);
+        pc.controls.target.copy(target);
+        pc.controls.update();
+        wm.camera.position.copy(pos);
+        wm.controls.target.copy(target);
+        wm.controls.update();
+        syncingRef.current = false;
+      } else {
+        camGoalRef.current = { pos, target };
+      }
       setActivePreset(preset);
     },
     [scan.structure, isLive, computeAspectBoost]
@@ -176,7 +268,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     // --- LEFT: Deep-Navy Architectural Point Cloud Scene ---
     const pcScene = new THREE.Scene();
     pcScene.background = new THREE.Color(0x0b1120);
-    pcScene.fog = new THREE.FogExp2(0x0b1120, 0.036);
+    pcScene.fog = new THREE.FogExp2(0x0b1120, 0.032);
 
     const pcGrid = new THREE.GridHelper(16, 16, 0x263b59, 0x152236);
     pcScene.add(pcGrid);
@@ -218,16 +310,40 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       uCutHeight: { value: 0.36 },
     };
 
-    // --- RIGHT: Architectural Studio White-Model Scene ---
-    const wmScene = new THREE.Scene();
-    wmScene.background = new THREE.Color(0xdde4ee);
-    wmScene.fog = new THREE.Fog(0xdde4ee, 13.0, 32);
+    // Pre-allocated GPU point cloud buffer for zero-GC live scanning FPS!
+    const livePosBuf = new Float32Array(LIVE_PC_CAPACITY * 3);
+    const liveColBuf = new Float32Array(LIVE_PC_CAPACITY * 3);
+    const liveGeo = new THREE.BufferGeometry();
+    const posAttr = new THREE.BufferAttribute(livePosBuf, 3);
+    const colAttr = new THREE.BufferAttribute(liveColBuf, 3);
+    posAttr.setUsage(THREE.DynamicDrawUsage);
+    colAttr.setUsage(THREE.DynamicDrawUsage);
+    liveGeo.setAttribute('position', posAttr);
+    liveGeo.setAttribute('color', colAttr);
+    liveGeo.setDrawRange(0, 0);
+    const liveMat = new THREE.PointsMaterial({
+      size: 0.056,
+      map: pointDiscTex,
+      alphaTest: 0.3,
+      transparent: true,
+      vertexColors: true,
+      sizeAttenuation: true,
+    });
+    attachCutawayShader(liveMat, cutUniforms);
+    const livePoints = new THREE.Points(liveGeo, liveMat);
+    livePoints.frustumCulled = false;
+    pcScene.add(livePoints);
 
-    // 3-point architectural lighting
-    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x94a3b8, 0.94);
+    // --- RIGHT: Architectural Studio 3D Room Scene ---
+    const wmScene = new THREE.Scene();
+    wmScene.background = new THREE.Color(0xdce3ee);
+    wmScene.fog = new THREE.Fog(0xdce3ee, 14.0, 34);
+
+    // Warm architectural 3-point studio lighting
+    const hemi = new THREE.HemisphereLight(0xfdfcfb, 0x8a99ad, 0.96);
     wmScene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xfffaf0, 1.38);
+    const keyLight = new THREE.DirectionalLight(0xfff9ee, 1.42);
     keyLight.position.set(5.5, 9.6, 4.8);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(2048, 2048);
@@ -242,7 +358,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     wmScene.add(keyLight);
     wmScene.add(keyLight.target);
 
-    const rimLight = new THREE.DirectionalLight(0xbfd7ff, 0.44);
+    const rimLight = new THREE.DirectionalLight(0xbfd7ff, 0.48);
     rimLight.position.set(-6.0, 4.8, -5.2);
     wmScene.add(rimLight);
 
@@ -273,13 +389,25 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     wmControls.maxPolarAngle = Math.PI * 0.495;
     wmControls.target.set(0, 0.72, 0);
 
+    // Cancel camera glide if user grabs controls manually
+    const cancelGoal = () => {
+      camGoalRef.current = null;
+    };
+    pcControls.addEventListener('start', cancelGoal);
+    wmControls.addEventListener('start', cancelGoal);
+
     const roomGroup = new THREE.Group();
     const furnitureGroup = new THREE.Group();
+    const hybridCloudGroup = new THREE.Group();
     const avatarGroup = buildScannerAvatar();
     const raysGroup = new THREE.Group();
     const measureGroup = new THREE.Group();
-    wmScene.add(roomGroup, furnitureGroup, avatarGroup, raysGroup, measureGroup);
+    wmScene.add(roomGroup, furnitureGroup, hybridCloudGroup, avatarGroup, raysGroup, measureGroup);
+
     const contactShadowTex = createContactShadowTexture();
+    const floorRealTex = createArchitecturalFloorTexture(true);
+    const floorClayTex = createArchitecturalFloorTexture(false);
+    const wallAoTex = createWallAoTexture();
 
     pcEngineRef.current = {
       scene: pcScene,
@@ -288,6 +416,9 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       controls: pcControls,
       roomWireGroup: pcRoomWireGroup,
       dynamicGroup: pcDynamicGroup,
+      livePoints,
+      livePosBuf,
+      liveColBuf,
       pointDiscTex,
       cutUniforms,
     };
@@ -299,11 +430,17 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       keyLight,
       roomGroup,
       furnitureGroup,
+      hybridCloudGroup,
       avatarGroup,
       raysGroup,
       measureGroup,
       contactShadowTex,
+      floorRealTex,
+      floorClayTex,
+      wallAoTex,
+      pointDiscTex,
       walls: [],
+      wallMounted: [],
       roomCenter: [0, 0],
       roomHalf: [2.3, 1.9],
       roomSpan: 4.6,
@@ -314,13 +451,34 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     let animId = 0;
     const animate = () => {
       animId = requestAnimationFrame(animate);
+
+      // Smooth preset camera glide
+      const goal = camGoalRef.current;
+      if (goal) {
+        syncingRef.current = true;
+        pcCamera.position.lerp(goal.pos, 0.14);
+        pcControls.target.lerp(goal.target, 0.14);
+        wmCamera.position.lerp(goal.pos, 0.14);
+        wmControls.target.lerp(goal.target, 0.14);
+        if (
+          wmCamera.position.distanceToSquared(goal.pos) < 0.0004 &&
+          wmControls.target.distanceToSquared(goal.target) < 0.0004
+        ) {
+          pcCamera.position.copy(goal.pos);
+          pcControls.target.copy(goal.target);
+          wmCamera.position.copy(goal.pos);
+          wmControls.target.copy(goal.target);
+          camGoalRef.current = null;
+        }
+        syncingRef.current = false;
+      }
+
       pcControls.update();
       wmControls.update();
 
       const pcState = pcEngineRef.current;
       const wmState = wmEngineRef.current;
 
-      // Update Point Cloud GPU dynamic front-wall cutaway uniforms
       if (pcState && wmState) {
         const [rcx, rcz] = wmState.roomCenter;
         const [rhw, rhd] = wmState.roomHalf;
@@ -342,7 +500,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
         );
       }
 
-      // Dynamic camera-facing wall cutaway + context-aware ruler/avatar visibility
+      // Dynamic camera-facing wall cutaway
       if (wmState && wmState.walls.length > 0) {
         const [rcx, rcz] = wmState.roomCenter;
         const [rhw, rhd] = wmState.roomHalf;
@@ -370,7 +528,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
         for (const w of wmState.walls) {
           const dot = w.normalX * camDirX + w.normalZ * camDirZ;
           const isBlocking = !isInside && dot < -0.14;
-          const targetH = isTopDown ? 0.44 : isBlocking ? 0.28 : w.fullH;
+          const targetH = isTopDown ? 0.44 : isBlocking ? 0.26 : w.fullH;
           w.currentH += (targetH - w.currentH) * 0.18;
 
           const bodyH = Math.max(0.02, w.currentH - w.baseboardH);
@@ -378,10 +536,22 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
           w.capMesh.position.y = w.currentH + 0.012;
 
           const isLow = w.currentH < w.fullH * 0.45;
-          const targetOpacity = isTopDown ? 0.92 : isBlocking ? 0.24 : 0.96;
+          const targetOpacity = isTopDown ? 0.92 : isBlocking ? 0.2 : 0.96;
           w.bodyMat.opacity += (targetOpacity - w.bodyMat.opacity) * 0.18;
           w.bodyMesh.castShadow = !isLow;
-          w.edgeMat.opacity = isTopDown ? 0.7 : isLow ? 0.34 : 0.55;
+          w.edgeMat.opacity = isTopDown ? 0.7 : isLow ? 0.32 : 0.55;
+        }
+
+        // Sync wall-mounted openings (doors, windows, wall ACs) with their host wall cutaway
+        for (const entry of wmState.wallMounted) {
+          const dot = entry.normalX * camDirX + entry.normalZ * camDirZ;
+          const hideEntry = !isInside && (isTopDown || dot < -0.14);
+          for (const child of entry.meshGroup.children) {
+            child.visible = !hideEntry || Boolean(child.userData?.keepOnCutaway);
+          }
+          if (entry.pinGroup) {
+            entry.pinGroup.visible = !hideEntry;
+          }
         }
       }
 
@@ -408,15 +578,23 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     return () => {
       cancelAnimationFrame(animId);
       ro.disconnect();
+      pcControls.removeEventListener('start', cancelGoal);
+      wmControls.removeEventListener('start', cancelGoal);
       disposeGroupChildren(pcRoomWireGroup);
       disposeGroupChildren(pcDynamicGroup);
       disposeGroupChildren(roomGroup);
       disposeGroupChildren(furnitureGroup);
+      disposeGroupChildren(hybridCloudGroup);
       disposeGroupChildren(avatarGroup);
       disposeGroupChildren(raysGroup);
       disposeGroupChildren(measureGroup);
+      liveGeo.dispose();
+      liveMat.dispose();
       pointDiscTex.dispose();
       contactShadowTex.dispose();
+      floorRealTex.dispose();
+      floorClayTex.dispose();
+      wallAoTex.dispose();
       pcGrid.geometry.dispose();
       (pcGrid.material as THREE.Material).dispose();
       pcControls.dispose();
@@ -484,7 +662,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     };
   }, [layoutMode]);
 
-  // Rebuild static room structure, floor slab, dynamic walls, dimension rulers & point-cloud wireframe
+  // Rebuild static room structure, textured AO floor slab, AO walls, rulers & wireframe
   useEffect(() => {
     const pc = pcEngineRef.current;
     const wm = wmEngineRef.current;
@@ -505,7 +683,6 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     pc.cutUniforms.uRoomCenter.value.set(cx, cz);
     pc.cutUniforms.uRoomHalf.value.set(width / 2, depth / 2);
 
-    // Recenter directional light shadow frustum on room center
     wm.keyLight.position.set(cx + span * 1.15, span * 1.85 + 2.2, cz + span * 1.0);
     wm.keyLight.target.position.set(cx, 0, cz);
     const sHalf = Math.max(4.5, span * 0.95);
@@ -515,23 +692,21 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     wm.keyLight.shadow.camera.bottom = -sHalf;
     wm.keyLight.shadow.camera.updateProjectionMatrix();
 
-    // Point-cloud room spatial frame wireframe
     disposeGroupChildren(pc.roomWireGroup);
     pc.roomWireGroup.add(buildRoomBoundsWireframe(cx, cz, width, depth, height));
 
-    // White-model architectural diorama room shell
     disposeGroupChildren(wm.roomGroup);
     wm.walls = [];
 
-    // Thick extruded architectural floor slab (warm alabaster top + darker slate plinth sides)
+    // Thick extruded architectural floor slab with baked AO oak/clay surface
     const slabH = 0.14;
     const slabTopMat = new THREE.MeshStandardMaterial({
-      color: 0xf6f5f1,
-      roughness: 0.86,
+      map: modelRenderMode === 'clay' ? wm.floorClayTex : wm.floorRealTex,
+      roughness: modelRenderMode === 'clay' ? 0.88 : 0.78,
       metalness: 0.02,
     });
     const slabSideMat = new THREE.MeshStandardMaterial({
-      color: 0x7c8aa0,
+      color: 0x64748b,
       roughness: 0.72,
       metalness: 0.06,
     });
@@ -550,26 +725,23 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     wm.roomGroup.add(floorMesh);
     wm.floorMesh = floorMesh;
 
-    // Crisp 0.5m / 1.0m metric architectural floor grid inside exact room bounds
     wm.roomGroup.add(buildArchitecturalFloorGrid(cx, cz, width, depth));
 
-    // Architectural 3D dimension rulers (South width, East depth, toggleable NW height)
     const { group: rulersGroup, heightGroup } = buildDimensionRulers(cx, cz, width, depth, height);
     wm.rulersGroup = rulersGroup;
     wm.heightRulerGroup = heightGroup;
     wm.roomGroup.add(rulersGroup);
 
-    // Dynamic camera-facing cutaway architectural walls with baseboard plinth + top cap
     const baseboardMat = new THREE.MeshStandardMaterial({
       color: 0xcbd5e1,
-      roughness: 0.68,
+      roughness: 0.65,
     });
     const capMat = new THREE.MeshStandardMaterial({
       color: 0x64748b,
       roughness: 0.55,
       metalness: 0.08,
     });
-    const baseboardH = 0.09;
+    const baseboardH = 0.095;
 
     walls.forEach((w) => {
       const dx = w.end[0] - w.start[0];
@@ -591,19 +763,18 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       wallGroup.position.set(mx, 0, mz);
       wallGroup.rotation.y = -Math.atan2(dz, dx);
 
-      // Baseboard trim strip (always visible at floor-wall junction)
       const baseGeo = new THREE.BoxGeometry(len + wallThick * 0.5, baseboardH, wallThick + 0.016);
       const baseMesh = new THREE.Mesh(baseGeo, baseboardMat);
       baseMesh.position.y = baseboardH / 2;
       baseMesh.receiveShadow = true;
       wallGroup.add(baseMesh);
 
-      // Scalable upper wall body (unit height translated +0.5 so scale.y grows upward cleanly)
       const bodyGeo = new THREE.BoxGeometry(len + wallThick * 0.5, 1, wallThick);
       bodyGeo.translate(0, 0.5, 0);
       const bodyMat = new THREE.MeshStandardMaterial({
-        color: 0xf4f6f9,
-        roughness: 0.82,
+        map: wm.wallAoTex,
+        color: 0xffffff,
+        roughness: 0.84,
         transparent: true,
         opacity: 0.96,
       });
@@ -620,21 +791,19 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       bodyMesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(bodyGeo), edgeMat));
       wallGroup.add(bodyMesh);
 
-      // Crisp architectural wall cross-section top cap
       const capGeo = new THREE.BoxGeometry(len + wallThick * 0.52, 0.026, wallThick + 0.01);
       const capMesh = new THREE.Mesh(capGeo, capMat);
       capMesh.position.y = height + 0.012;
       wallGroup.add(capMesh);
 
-      // Initialize height immediately based on current camera direction so first frame has zero pop
       const camDx = wm.camera.position.x - cx;
       const camDz = wm.camera.position.z - cz;
       const hd = Math.max(0.001, Math.hypot(camDx, camDz));
       const initialBlocking = nx * (camDx / hd) + nz * (camDz / hd) < -0.14;
-      const initH = initialBlocking ? 0.28 : height;
+      const initH = initialBlocking ? 0.26 : height;
       bodyMesh.scale.y = Math.max(0.02, initH - baseboardH);
       capMesh.position.y = initH + 0.012;
-      bodyMat.opacity = initialBlocking ? 0.24 : 0.96;
+      bodyMat.opacity = initialBlocking ? 0.2 : 0.96;
       bodyMesh.castShadow = !initialBlocking;
 
       wm.roomGroup.add(wallGroup);
@@ -651,7 +820,6 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       });
     });
 
-    // Dashed walking path on the white-model floor
     if (scan.trajectory.length > 1) {
       const pts = scan.trajectory.map((p) => new THREE.Vector3(p.position[0], 0.024, p.position[2]));
       const pathGeo = new THREE.BufferGeometry().setFromPoints(pts);
@@ -667,10 +835,9 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       wm.roomGroup.add(pathLine);
     }
 
-    // Only reset OrbitControls camera & measurements when switching to a different scan ID
     if (scanChanged) {
       if (hadPreviousScan) {
-        applyCameraPreset('iso');
+        applyCameraPreset('iso', true);
       } else {
         const boost = computeAspectBoost();
         const dist = (isLive ? span * 1.02 : span * 1.08) * boost;
@@ -689,9 +856,9 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       setMeasureLabel(null);
       onMeasureDistanceChange?.(null);
     }
-  }, [scan, isLive, onMeasureDistanceChange, applyCameraPreset, computeAspectBoost]);
+  }, [scan.id, scan.structure, modelRenderMode, isLive, onMeasureDistanceChange, applyCameraPreset, computeAspectBoost]);
 
-  // Rebuild dynamic point cloud, fitted furniture, leader-line labels, avatar & distance lines
+  // Rebuild dynamic point cloud, semantic wireframes, fitted models, hybrid overlay, labels & distance lines
   useEffect(() => {
     const pc = pcEngineRef.current;
     const wm = wmEngineRef.current;
@@ -703,124 +870,97 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       ? Math.max(0, trajLen - 1)
       : Math.min(Math.max(0, trajLen - 1), replayFrame);
 
-    // --- LEFT VIEW: Crisp Circular-Disc Point Cloud + Trajectory + Camera Frustum ---
     disposeGroupChildren(pc.dynamicGroup);
+    disposeGroupChildren(wm.hybridCloudGroup);
 
     const { positions, colors, frameIndices, count } = scan.pointCloud;
     const activeFramePoints: [number, number, number][] = [];
     const roomH = Math.max(2.2, scan.structure.height);
 
-    if (count > 0) {
-      let posArr: Float32Array;
-      let colArr: Float32Array;
+    let outCount = 0;
+    const maxCap = Math.min(count, LIVE_PC_CAPACITY);
 
+    if (maxCap > 0) {
       if (showAllFrames) {
-        posArr = positions.length === count * 3 ? positions : positions.subarray(0, count * 3);
-        colArr = new Float32Array(count * 3);
+        outCount = maxCap;
+        pc.livePosBuf.set(positions.subarray(0, maxCap * 3));
         if (pointColorMode === 'height') {
-          for (let i = 0; i < count; i++) {
+          for (let i = 0; i < maxCap; i++) {
             const p = i * 3;
-            const y = posArr[p + 1];
+            const y = pc.livePosBuf[p + 1];
             const [r, g, b] = heightToTurbo(y / roomH);
-            colArr[p] = r;
-            colArr[p + 1] = g;
-            colArr[p + 2] = b;
+            pc.liveColBuf[p] = r;
+            pc.liveColBuf[p + 1] = g;
+            pc.liveColBuf[p + 2] = b;
             if (frameIndices[i] === maxFrame && activeFramePoints.length < 28 && i % 6 === 0) {
-              activeFramePoints.push([posArr[p], y, posArr[p + 2]]);
+              activeFramePoints.push([pc.livePosBuf[p], y, pc.livePosBuf[p + 2]]);
             }
           }
         } else {
-          for (let i = 0; i < count; i++) {
+          for (let i = 0; i < maxCap; i++) {
             const p = i * 3;
             const [r, g, b] = liftPointRgb(colors[p], colors[p + 1], colors[p + 2]);
-            colArr[p] = r;
-            colArr[p + 1] = g;
-            colArr[p + 2] = b;
+            pc.liveColBuf[p] = r;
+            pc.liveColBuf[p + 1] = g;
+            pc.liveColBuf[p + 2] = b;
             if (frameIndices[i] === maxFrame && activeFramePoints.length < 28 && i % 6 === 0) {
-              activeFramePoints.push([posArr[p], posArr[p + 1], posArr[p + 2]]);
+              activeFramePoints.push([pc.livePosBuf[p], pc.livePosBuf[p + 1], pc.livePosBuf[p + 2]]);
             }
           }
         }
       } else {
-        const visiblePos: number[] = [];
-        const visibleCol: number[] = [];
-        for (let i = 0; i < count; i++) {
+        for (let i = 0; i < count && outCount < LIVE_PC_CAPACITY; i++) {
           const fIdx = frameIndices[i];
           if (fIdx > maxFrame) continue;
-          const p = i * 3;
-          const x = positions[p];
-          const y = positions[p + 1];
-          const z = positions[p + 2];
-          visiblePos.push(x, y, z);
-
+          const s = i * 3;
+          const d = outCount * 3;
+          const x = positions[s];
+          const y = positions[s + 1];
+          const z = positions[s + 2];
+          pc.livePosBuf[d] = x;
+          pc.livePosBuf[d + 1] = y;
+          pc.livePosBuf[d + 2] = z;
           if (pointColorMode === 'height') {
             const [r, g, b] = heightToTurbo(y / roomH);
-            visibleCol.push(r, g, b);
+            pc.liveColBuf[d] = r;
+            pc.liveColBuf[d + 1] = g;
+            pc.liveColBuf[d + 2] = b;
           } else {
-            const [r, g, b] = liftPointRgb(colors[p], colors[p + 1], colors[p + 2]);
-            visibleCol.push(r, g, b);
+            const [r, g, b] = liftPointRgb(colors[s], colors[s + 1], colors[s + 2]);
+            pc.liveColBuf[d] = r;
+            pc.liveColBuf[d + 1] = g;
+            pc.liveColBuf[d + 2] = b;
           }
-
           if (fIdx === maxFrame && activeFramePoints.length < 28 && i % 6 === 0) {
             activeFramePoints.push([x, y, z]);
           }
+          outCount++;
         }
-        posArr = new Float32Array(visiblePos);
-        colArr = new Float32Array(visibleCol);
       }
+    }
 
-      if (posArr.length > 0) {
-        const pcGeo = new THREE.BufferGeometry();
-        pcGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-        pcGeo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
-        const pcMat = new THREE.PointsMaterial({
-          size: isLive ? 0.055 : 0.054,
-          map: pc.pointDiscTex,
-          alphaTest: 0.32,
-          transparent: true,
-          vertexColors: true,
-          sizeAttenuation: true,
-        });
-        pcMat.customProgramCacheKey = () => 'roommap-pc-cutaway-v1';
-        pcMat.onBeforeCompile = (shader) => {
-          Object.assign(shader.uniforms, pc.cutUniforms);
-          shader.vertexShader = shader.vertexShader
-            .replace(
-              '#include <common>',
-              `#include <common>
-uniform float uCutActive;
-uniform float uTopDown;
-uniform vec2 uRoomCenter;
-uniform vec2 uRoomHalf;
-uniform vec2 uCamDir;
-uniform float uCutBand;
-uniform float uCutHeight;`
-            )
-            .replace(
-              '#include <fog_vertex>',
-              `if (uCutActive > 0.5) {
-  vec4 rmWp = modelMatrix * vec4(transformed, 1.0);
-  if (uTopDown > 0.5) {
-    if (rmWp.y > 2.15) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      gl_PointSize = 0.0;
-    }
-  } else if (rmWp.y > uCutHeight) {
-    bool cE = uCamDir.x > 0.14 && rmWp.x > (uRoomCenter.x + uRoomHalf.x - uCutBand);
-    bool cW = uCamDir.x < -0.14 && rmWp.x < (uRoomCenter.x - uRoomHalf.x + uCutBand);
-    bool cS = uCamDir.y > 0.14 && rmWp.z > (uRoomCenter.y + uRoomHalf.y - uCutBand);
-    bool cN = uCamDir.y < -0.14 && rmWp.z < (uRoomCenter.y - uRoomHalf.y + uCutBand);
-    if (cE || cW || cS || cN) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      gl_PointSize = 0.0;
-    }
-  }
-}
-#include <fog_vertex>`
-            );
-        };
-        pc.dynamicGroup.add(new THREE.Points(pcGeo, pcMat));
-      }
+    const posAttr = pc.livePoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const colAttr = pc.livePoints.geometry.getAttribute('color') as THREE.BufferAttribute;
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+    pc.livePoints.geometry.setDrawRange(0, outCount);
+
+    // HYBRID MODE: fuse real scanned RGB voxel point cloud directly inside the architectural room viewport!
+    if (modelRenderMode === 'hybrid' && outCount > 0) {
+      const hybridGeo = new THREE.BufferGeometry();
+      hybridGeo.setAttribute('position', new THREE.BufferAttribute(pc.livePosBuf.slice(0, outCount * 3), 3));
+      hybridGeo.setAttribute('color', new THREE.BufferAttribute(pc.liveColBuf.slice(0, outCount * 3), 3));
+      const hybridMat = new THREE.PointsMaterial({
+        size: 0.048,
+        map: wm.pointDiscTex,
+        alphaTest: 0.3,
+        transparent: true,
+        opacity: 0.88,
+        vertexColors: true,
+        sizeAttenuation: true,
+      });
+      attachCutawayShader(hybridMat, pc.cutUniforms);
+      wm.hybridCloudGroup.add(new THREE.Points(hybridGeo, hybridMat));
     }
 
     // Trajectory line in dark point-cloud view
@@ -834,7 +974,6 @@ uniform float uCutHeight;`
       pc.dynamicGroup.add(tLine);
     }
 
-    // Active camera frustum + rays (left view)
     const activePose = trajLen > 0 ? scan.trajectory[isLive ? trajLen - 1 : maxFrame] : undefined;
     if (activePose) {
       const camPos = new THREE.Vector3(...activePose.position);
@@ -877,9 +1016,10 @@ uniform float uCutHeight;`
       }
     }
 
-    // --- RIGHT VIEW: Fitted Clay Furniture + Decluttered Leader-Line Labels + Distance Lines ---
+    // --- RIGHT VIEW: Fitted Models + Semantic Point Cloud Wireframes + Labels + Distance Lines ---
     disposeGroupChildren(wm.furnitureGroup);
     disposeGroupChildren(wm.raysGroup);
+    wm.wallMounted = [];
 
     const visibleObjects = scan.objects.filter(
       (obj) => showAllFrames || obj.frameFirstSeen <= maxFrame
@@ -891,10 +1031,28 @@ uniform float uCutHeight;`
     const placedLabelAnchors: [number, number, number][] = [];
     for (const obj of visibleObjects) {
       const isSelected = obj.id === selectedObjectId;
-      const meshGroup = buildParametricFurniture(obj, isSelected, wm.contactShadowTex);
+      const meshGroup = buildParametricFurniture(obj, isSelected, wm.contactShadowTex, modelRenderMode);
       wm.furnitureGroup.add(meshGroup);
 
-      // Show floating pin labels for primary floor furniture, plus any tabletop item when selected
+      // Subtle semantic 3D bounding wireframe in left Point Cloud viewport so clusters are instantly identifiable!
+      if (obj.supportSurface !== 'tabletop' || isSelected) {
+        const [sw, sh, sd] = obj.size;
+        const wfGeo = new THREE.BoxGeometry(sw, sh, sd);
+        const wf = new THREE.LineSegments(
+          new THREE.EdgesGeometry(wfGeo),
+          new THREE.LineBasicMaterial({
+            color: isSelected ? 0x38bdf8 : obj.supportSurface === 'wall' ? 0xfbbf24 : 0x60a5fa,
+            transparent: true,
+            opacity: isSelected ? 0.92 : 0.28,
+          })
+        );
+        wfGeo.dispose();
+        wf.position.set(obj.position[0], obj.position[1] + sh * 0.5, obj.position[2]);
+        wf.rotation.y = obj.rotationY;
+        pc.dynamicGroup.add(wf);
+      }
+
+      let pinGroup: THREE.Group | undefined;
       const shouldLabel = isSelected || (showThumbnails && obj.supportSurface !== 'tabletop');
       if (shouldLabel) {
         const distVal =
@@ -902,8 +1060,7 @@ uniform float uCutHeight;`
             ? obj.distanceM
             : Math.hypot(obj.position[0] - refX, obj.position[2] - refZ);
 
-        // Stagger stem height when another label is close in XZ to prevent overlap
-        let stemH = isSelected ? 0.38 : 0.25;
+        let stemH = isSelected ? 0.38 : obj.supportSurface === 'wall' ? 0.16 : 0.25;
         const baseTop = obj.position[1] + obj.size[1];
         for (const [px, py, pz] of placedLabelAnchors) {
           if (Math.hypot(obj.position[0] - px, obj.position[2] - pz) < 1.45 && Math.abs(baseTop + stemH - py) < 0.3) {
@@ -912,18 +1069,26 @@ uniform float uCutHeight;`
         }
         placedLabelAnchors.push([obj.position[0], baseTop + stemH, obj.position[2]]);
 
-        const pin = buildLeaderPinLabel(
+        pinGroup = buildLeaderPinLabel(
           obj,
           isSelected,
           showThumbnails,
           isSelected ? `${distVal.toFixed(1)}m` : undefined,
           stemH
         );
-        wm.furnitureGroup.add(pin);
+        wm.furnitureGroup.add(pinGroup);
+      }
+
+      if (obj.supportSurface === 'wall') {
+        wm.wallMounted.push({
+          normalX: Math.sin(obj.rotationY),
+          normalZ: Math.cos(obj.rotationY),
+          meshGroup,
+          pinGroup,
+        });
       }
     }
 
-    // Floor-level dashed distance line for selected object (or latest live object)
     const distTarget =
       visibleObjects.find((o) => o.id === selectedObjectId) ||
       (isLive && visibleObjects.length > 0 ? visibleObjects[visibleObjects.length - 1] : undefined);
@@ -939,7 +1104,6 @@ uniform float uCutHeight;`
       }
     }
 
-    // Update sleek floor scanner indicator & subtle live frustum
     wm.hasActivePose = Boolean(activePose);
     if (activePose) {
       wm.avatarGroup.visible = true;
@@ -989,9 +1153,9 @@ uniform float uCutHeight;`
     } else {
       wm.avatarGroup.visible = false;
     }
-  }, [scan, pointColorMode, replayFrame, selectedObjectId, showThumbnails, isLive]);
+  }, [scan, pointColorMode, modelRenderMode, replayFrame, selectedObjectId, showThumbnails, isLive]);
 
-  // Smoothly focus camera target on selected object only when selection changes
+  // Smoothly focus camera target on selected object
   useEffect(() => {
     if (!selectedObjectId) {
       lastFocusedObjectIdRef.current = null;
@@ -1017,7 +1181,6 @@ uniform float uCutHeight;`
     }
   }, [selectedObjectId, scan.objects, syncCameras]);
 
-  // Click handling on right canvas: select object or drop measurement pins
   const handleRightCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const wm = wmEngineRef.current;
     const el = wmContainerRef.current;
@@ -1081,6 +1244,17 @@ uniform float uCutHeight;`
     }
   };
 
+  const selectedObj = selectedObjectId
+    ? scan.objects.find((o) => o.id === selectedObjectId) || null
+    : null;
+
+  const rightBadgeLabel =
+    modelRenderMode === 'hybrid'
+      ? '虚实融合视图'
+      : modelRenderMode === 'clay'
+        ? '建筑白模视图'
+        : '实景 3D 重建';
+
   return (
     <div className={`dual-viewport layout-${layoutMode} ${isLive ? 'is-live' : ''}`}>
       {/* LEFT PANEL: Raw 3D Point Cloud */}
@@ -1091,12 +1265,12 @@ uniform float uCutHeight;`
           <span className="dot dot-cyan" />
           {isLive
             ? `实时点云 · ${scan.pointCloud.count.toLocaleString()} 点`
-            : `原始 3D 语义点云 · ${scan.pointCloud.count.toLocaleString()} 点`}
+            : `3D 语义体素点云 · ${scan.pointCloud.count.toLocaleString()} 点`}
         </div>
         <div ref={pcContainerRef} className="canvas-host" />
       </div>
 
-      {/* RIGHT PANEL: Fitted Parametric White-Model Room */}
+      {/* RIGHT PANEL: Reconstructed 3D Room */}
       <div
         className={`viewport-pane pane-whitemodel ${layoutMode === 'pointcloud' ? 'hidden-pane' : ''}`}
         onClick={handleRightCanvasClick}
@@ -1104,14 +1278,50 @@ uniform float uCutHeight;`
         <div className="pane-badge light">
           <span className="dot dot-blue" />
           {isLive
-            ? `实时白模 · ${scan.structure.width}×${scan.structure.depth}m · ${scan.objects.length} 物体`
-            : `拟合 3D 参数化白模 · ${scan.structure.width}m × ${scan.structure.depth}m · ${scan.objects.length} 物体`}
+            ? `${rightBadgeLabel} · ${scan.structure.width}×${scan.structure.depth}m · ${scan.objects.length} 物体`
+            : `${rightBadgeLabel} · ${scan.structure.width}m × ${scan.structure.depth}m · ${scan.objects.length} 物体`}
         </div>
         {measureMode && (
           <div className="measure-banner">
-            测距模式：{measureLabel || '点击白模房间任意两点估算距离'}
+            测距模式：{measureLabel || '点击 3D 房间任意两点估算距离'}
           </div>
         )}
+
+        {/* Selected Object Real-Scan Inspector Card */}
+        {selectedObj && !isLive && (
+          <div className="selected-obj-card" onClick={(e) => e.stopPropagation()}>
+            {selectedObj.thumbnailUrl && (
+              <img src={selectedObj.thumbnailUrl} alt={selectedObj.name} className="sel-card-thumb" />
+            )}
+            <div className="sel-card-body">
+              <div className="sel-card-title">
+                {selectedObj.primaryColor && (
+                  <span className="color-dot" style={{ background: selectedObj.primaryColor }} />
+                )}
+                <strong>{selectedObj.name}</strong>
+                <span className="sel-cat-pill">{CATEGORY_LABELS_ZH[selectedObj.category] || '物品'}</span>
+              </div>
+              <div className="sel-card-meta">
+                <span>
+                  尺寸 {selectedObj.size[0]}×{selectedObj.size[2]}×{selectedObj.size[1]}m
+                </span>
+                {typeof selectedObj.distanceM === 'number' && (
+                  <span> · 距相机 {selectedObj.distanceM.toFixed(1)}m</span>
+                )}
+                <span> · 置信度 {Math.round(selectedObj.confidence * 100)}%</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="sel-card-close"
+              onClick={() => onSelectObject(null)}
+              aria-label="关闭卡片"
+            >
+              ×
+            </button>
+          </div>
+        )}
+
         <div ref={wmContainerRef} className="canvas-host" />
       </div>
 
@@ -1140,9 +1350,18 @@ uniform float uCutHeight;`
           data-camera-preset="interior"
           className={activePreset === 'interior' ? 'active' : ''}
           onClick={() => applyCameraPreset('interior')}
-          title="室内低角度人眼视角"
+          title="室内斜角视角"
         >
           内景
+        </button>
+        <button
+          type="button"
+          data-camera-preset="eye"
+          className={activePreset === 'eye' ? 'active' : ''}
+          onClick={() => applyCameraPreset('eye')}
+          title="第一人称人眼漫游视角"
+        >
+          漫游
         </button>
       </div>
     </div>

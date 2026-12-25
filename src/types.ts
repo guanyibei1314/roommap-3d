@@ -2,15 +2,26 @@ export type ObjectCategory =
   | 'bed'
   | 'desk'
   | 'table'
+  | 'nightstand'
   | 'chair'
   | 'sofa'
   | 'wardrobe'
+  | 'cabinet'
   | 'shelf'
   | 'tv'
   | 'monitor'
   | 'laptop'
   | 'lamp'
   | 'plant'
+  | 'ac'
+  | 'fridge'
+  | 'washer'
+  | 'appliance'
+  | 'trash_bin'
+  | 'luggage'
+  | 'fan'
+  | 'door'
+  | 'window'
   | 'small_item';
 
 export interface BoundingBox2D {
@@ -74,7 +85,13 @@ export interface RoomStructure {
   walls: RoomWall[];
 }
 
-export type ObjectPlacement = 'against_wall' | 'corner' | 'center' | 'on_surface';
+export type ObjectPlacement = 'against_wall' | 'corner' | 'center' | 'on_surface' | 'on_wall';
+
+/**
+ * Compact scanned 3D local voxel cell belonging to an object,
+ * stored relative to the object's bottom-center local frame (`[dx, dy, dz, r, g, b]`).
+ */
+export type ObjectVoxelPoint = [number, number, number, number, number, number];
 
 export interface FittedObject3D {
   id: string;
@@ -91,6 +108,11 @@ export interface FittedObject3D {
   supportSurface: 'floor' | 'tabletop' | 'wall';
   placement?: ObjectPlacement;
   distanceM?: number;
+  primaryColor?: string; // sampled real dominant surface hex color e.g. "#8b6946"
+  accentColor?: string; // sampled secondary surface hex color
+  observations?: number; // number of independent frames confirming this object
+  confirmed?: boolean; // true once multi-frame or high-confidence verified
+  voxelPoints?: ObjectVoxelPoint[]; // real scanned 3D shape voxels in local object frame
 }
 
 export interface ScanKeyframeSummary {
@@ -147,12 +169,17 @@ export interface PipelineProgress {
 }
 
 export interface LiveVlmOverlayItem {
+  id?: string;
   name: string;
   category: ObjectCategory;
   x: number; // 0..1 left
   y: number; // 0..1 top
   w: number; // 0..1 width
   h: number; // 0..1 height
+  confidence?: number;
+  distanceM?: number;
+  confirmed?: boolean;
+  tracked?: boolean; // true when projected live at high FPS from 3D map
   note?: string;
 }
 
@@ -163,6 +190,7 @@ export interface LiveMapperStats {
   vlmCalls: number;
   vlmStatus: 'idle' | 'analyzing' | 'ready' | 'error';
   vlmLastError?: string;
+  vlmLatencyMs?: number;
   yawDeg: number;
   pitchDeg: number;
   coveragePct: number; // 0..100 estimated horizontal angular coverage
@@ -175,4 +203,3 @@ export interface LiveMapperUpdate {
   stats: LiveMapperStats;
   overlays: LiveVlmOverlayItem[];
 }
-

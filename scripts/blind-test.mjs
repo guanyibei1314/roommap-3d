@@ -54,11 +54,22 @@ function startStaticAndProxyServer() {
             const upstreamRes = await fetch(`${UPSTREAM_ORIGIN}${pathname}${reqUrl.search}`, {
               method: req.method,
               headers: {
-                'content-type': req.headers['content-type'] || 'application/json',
+                ...(req.headers['content-type'] ? { 'content-type': req.headers['content-type'] } : {}),
+                ...(req.headers['range'] ? { range: req.headers['range'] } : {}),
               },
               body: req.method === 'GET' || req.method === 'HEAD' ? undefined : bodyBuf,
               signal: AbortSignal.timeout(45000),
             });
+            if (pathname.startsWith('/api/hf/')) {
+              const arrBuf = Buffer.from(await upstreamRes.arrayBuffer());
+              res.writeHead(upstreamRes.status, {
+                'Content-Type': upstreamRes.headers.get('content-type') || 'application/octet-stream',
+                'Access-Control-Allow-Origin': '*',
+                'Cache-Control': upstreamRes.headers.get('cache-control') || 'public, max-age=604800',
+              });
+              res.end(arrBuf);
+              return;
+            }
             const text = await upstreamRes.text();
             const ms = Date.now() - t0;
             let summary = {};

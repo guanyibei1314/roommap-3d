@@ -90,44 +90,315 @@ async function sampleRgbaGrid(dataUrl: string, w: number, h: number): Promise<Ui
   return ctx.getImageData(0, 0, w, h).data;
 }
 
+/**
+ * Projects a world 3D point back into normalized camera screen coordinates `(u, v, depthZ)`.
+ * Returns `null` if behind the camera (`depthZ <= 0.25m`).
+ */
+export function projectWorldPointToScreen(
+  wx: number,
+  wy: number,
+  wz: number,
+  pose: CameraPose,
+  aspect: number
+): { u: number; v: number; depthZ: number } | null {
+  const dx = wx - pose.position[0];
+  const dy = wy - pose.position[1];
+  const dz = wz - pose.position[2];
+
+  const cosY = Math.cos(pose.yaw);
+  const sinY = Math.sin(pose.yaw);
+  const cx = dx * cosY - dz * sinY;
+  const pz = dx * sinY + dz * cosY;
+
+  const cosP = Math.cos(pose.pitch);
+  const sinP = Math.sin(pose.pitch);
+  const cy = dy * cosP + pz * sinP;
+  const cz = -dy * sinP + pz * cosP;
+
+  const depthZ = -cz;
+  if (depthZ <= 0.25) return null;
+
+  const fovRad = (pose.fovDeg * Math.PI) / 180;
+  const tanHalfY = Math.tan(fovRad / 2);
+  const tanHalfX = tanHalfY * aspect;
+
+  const u = 0.5 + cx / (2 * tanHalfX * depthZ);
+  const v = 0.5 - cy / (2 * tanHalfY * depthZ);
+  return { u, v, depthZ };
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const to2 = (v: number) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+  return `#${to2(r)}${to2(g)}${to2(b)}`;
+}
+
+export interface ForegroundObjectSample {
+  depthM: number;
+  primaryColor?: string;
+  accentColor?: string;
+  measuredWidthM?: number;
+  measuredHeightM?: number;
+  measuredDepthM?: number;
+  voxelPoints: [number, number, number, number, number, number][];
+}
+
+/**
+ * Extracts foreground depth cluster (filtering out background wall bleed),
+ * real dominant & accent RGB colors, measured 3D extent, and local 3D voxel geometry
+ * for a detected 2D bounding box.
+ */
+export function sampleObjectForegroundStats(
+  depth: Float32Array,
+  dw: number,
+  dh: number,
+  rgba: Uint8ClampedArray | null,
+  rgbW: number,
+  rgbH: number,
+  box: { x: number; y: number; w: number; h: number },
+  pose: CameraPose,
+  aspect: number
+): ForegroundObjectSample {
+  const x0 = Math.max(1, Math.floor((box.x + box.w * 0.12) * dw));
+  const x1 = Math.min(dw - 2, Math.ceil((box.x + box.w * 0.88) * dw));
+  const y0 = Math.max(1, Math.floor((box.y + box.h * 0.12) * dh));
+  const y1 = Math.min(dh - 2, Math.ceil((box.y + box.h * 0.88) * dh));
+
+  const samples: { x: number; y: number; d: number }[] = [];
+  const stepX = Math.max(1, Math.floor((x1 - x0) / 22));
+  const stepY = Math.max(1, Math.floor((y1 - y0) / 22));
+
+  for (let y = y0; y <= y1; y += stepY) {
+    for (let x = x0; x <= x1; x += stepX) {
+      const d = depth[y * dw + x];
+      if (Number.isFinite(d) && d >= 0.42 && d <= 5.8) {
+        samples.push({ x, y, d });
+      }
+    }
+  }
+
+  if (samples.length < 4) {
+    return {
+      depthM: getMedianDepthInBox(depth, dw, dh, box),
+      voxelPoints: [],
+    };
+  }
+
+  // Find dominant foreground depth mode using 18cm bins (avoids background wall bias)
+  const binSize = 0.18;
+  const bins = new Map<number, number>();
+  const sortedD = samples.map((s) => s.d).sort((a, b) => a - b);
+  const p20 = sortedD[Math.floor(sortedD.length * 0.2)];
+  const p75 = sortedD[Math.floor(sortedD.length * 0.75)];
+
+  for (const s of samples) {
+    if (s.d <= p75 + 0.12) {
+      const b = Math.floor(s.d / binSize);
+      bins.set(b, (bins.get(b) || 0) + 1);
+    }
+  }
+
+  let bestBin = Math.floor(p20 / binSize);
+  let bestWeight = -1;
+  for (const [b, cnt] of bins.entries()) {
+    // Slightly prefer nearer cluster when counts tie (foreground object over rear wall)
+    const fgBonus = b * binSize <= p20 + 0.45 ? 1.28 : 1.0;
+    const score = cnt * fgBonus;
+    if (score > bestWeight) {
+      bestWeight = score;
+      bestBin = b;
+    }
+  }
+
+  const modeD = (bestBin + 0.5) * binSize;
+  const fgTol = Math.max(0.32, modeD * 0.2);
+
+  // Collect foreground 3D points & real RGB samples
+  const fgPoints: { wx: number; wy: number; wz: number; r: number; g: number; b: number }[] = [];
+  let sumX = 0;
+  let sumZ = 0;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  // Color quantization histogram (4x4x4 = 64 buckets) for dominant & accent color extraction
+  const colorBuckets = new Map<number, { cnt: number; r: number; g: number; b: number }>();
+
+  for (const s of samples) {
+    if (Math.abs(s.d - modeD) > fgTol) continue;
+    const u = (s.x + 0.5) / dw;
+    const v = (s.y + 0.5) / dh;
+    const [wx, wy, wz] = unprojectPoint(u, v, s.d, pose, aspect);
+    if (wy < -0.08 || wy > 2.68) continue;
+
+    let r = 210;
+    let g = 212;
+    let b = 216;
+    if (rgba && rgbW > 0 && rgbH > 0) {
+      const rx = Math.max(0, Math.min(rgbW - 1, Math.floor(u * rgbW)));
+      const ry = Math.max(0, Math.min(rgbH - 1, Math.floor(v * rgbH)));
+      const p4 = (ry * rgbW + rx) * 4;
+      r = rgba[p4];
+      g = rgba[p4 + 1];
+      b = rgba[p4 + 2];
+
+      const bk = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5);
+      const entry = colorBuckets.get(bk);
+      if (entry) {
+        entry.cnt++;
+        entry.r += r;
+        entry.g += g;
+        entry.b += b;
+      } else {
+        colorBuckets.set(bk, { cnt: 1, r, g, b });
+      }
+    }
+
+    fgPoints.push({ wx, wy: Math.max(0, wy), wz, r: r / 255, g: g / 255, b: b / 255 });
+    sumX += wx;
+    sumZ += wz;
+    if (wx < minX) minX = wx;
+    if (wx > maxX) maxX = wx;
+    if (wy < minY) minY = wy;
+    if (wy > maxY) maxY = wy;
+    if (wz < minZ) minZ = wz;
+    if (wz > maxZ) maxZ = wz;
+  }
+
+  let primaryColor: string | undefined;
+  let accentColor: string | undefined;
+  if (colorBuckets.size > 0) {
+    const ranked = [...colorBuckets.values()].sort((a, b) => b.cnt - a.cnt);
+    const c1 = ranked[0];
+    primaryColor = rgbToHex(c1.r / c1.cnt, c1.g / c1.cnt, c1.b / c1.cnt);
+    if (ranked.length > 1) {
+      // Pick second color that differs noticeably from primaryColor
+      const r1 = c1.r / c1.cnt;
+      const g1 = c1.g / c1.cnt;
+      const b1 = c1.b / c1.cnt;
+      const distinct = ranked.slice(1).find((c) => {
+        const dr = c.r / c.cnt - r1;
+        const dg = c.g / c.cnt - g1;
+        const db = c.b / c.cnt - b1;
+        return Math.hypot(dr, dg, db) > 36;
+      });
+      if (distinct) {
+        accentColor = rgbToHex(distinct.r / distinct.cnt, distinct.g / distinct.cnt, distinct.b / distinct.cnt);
+      }
+    }
+  }
+
+  const voxelPoints: [number, number, number, number, number, number][] = [];
+  if (fgPoints.length >= 4) {
+    const cx = sumX / fgPoints.length;
+    const cz = sumZ / fgPoints.length;
+    const baseY = Math.max(0, minY);
+    const cosR = Math.cos(-pose.yaw);
+    const sinR = Math.sin(-pose.yaw);
+    const seen = new Set<string>();
+    const cell = 0.065;
+
+    for (const pt of fgPoints) {
+      if (voxelPoints.length >= 140) break;
+      const dxW = pt.wx - cx;
+      const dzW = pt.wz - cz;
+      // Store in object-facing local frame
+      const lx = dxW * cosR - dzW * sinR;
+      const lz = dxW * sinR + dzW * cosR;
+      const ly = Math.max(0, pt.wy - baseY);
+      const qx = Math.round(lx / cell);
+      const qy = Math.round(ly / cell);
+      const qz = Math.round(lz / cell);
+      const key = `${qx},${qy},${qz}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      voxelPoints.push([
+        Number((qx * cell).toFixed(3)),
+        Number((qy * cell).toFixed(3)),
+        Number((qz * cell).toFixed(3)),
+        Number(pt.r.toFixed(2)),
+        Number(pt.g.toFixed(2)),
+        Number(pt.b.toFixed(2)),
+      ]);
+    }
+  }
+
+  const measuredWidthM = fgPoints.length >= 6 ? clamp(maxX - minX, 0.14, 2.8) : undefined;
+  const measuredHeightM = fgPoints.length >= 6 ? clamp(maxY - minY, 0.14, 2.4) : undefined;
+  const measuredDepthM = fgPoints.length >= 6 ? clamp(maxZ - minZ, 0.14, 2.4) : undefined;
+
+  return {
+    depthM: Number(clamp(modeD, 0.45, 5.8).toFixed(2)),
+    primaryColor,
+    accentColor,
+    measuredWidthM,
+    measuredHeightM,
+    measuredDepthM,
+    voxelPoints,
+  };
+}
+
 export const DEFAULT_DIMS: Record<ObjectCategory, [number, number, number]> = {
-  bed: [1.65, 0.56, 2.0],
+  bed: [1.65, 0.56, 2.02],
   desk: [1.35, 0.75, 0.68],
-  table: [0.68, 0.56, 0.56],
-  chair: [0.58, 0.94, 0.58],
-  sofa: [1.8, 0.82, 0.85],
-  wardrobe: [1.32, 2.02, 0.56],
-  shelf: [0.95, 1.65, 0.38],
-  tv: [0.95, 0.58, 0.14],
-  monitor: [0.6, 0.42, 0.15],
-  laptop: [0.34, 0.22, 0.24],
+  table: [0.95, 0.52, 0.62],
+  nightstand: [0.48, 0.52, 0.44],
+  chair: [0.58, 0.96, 0.58],
+  sofa: [1.82, 0.82, 0.86],
+  wardrobe: [1.36, 2.04, 0.56],
+  cabinet: [1.18, 0.68, 0.42],
+  shelf: [0.94, 1.66, 0.36],
+  tv: [1.12, 0.66, 0.12],
+  monitor: [0.62, 0.44, 0.16],
+  laptop: [0.35, 0.23, 0.24],
   lamp: [0.22, 0.42, 0.22],
-  plant: [0.42, 0.85, 0.42],
+  plant: [0.42, 0.88, 0.42],
+  ac: [0.92, 0.3, 0.22],
+  fridge: [0.68, 1.76, 0.64],
+  washer: [0.6, 0.85, 0.58],
+  appliance: [0.34, 0.52, 0.32],
+  trash_bin: [0.26, 0.36, 0.26],
+  luggage: [0.44, 0.66, 0.28],
+  fan: [0.38, 1.15, 0.38],
+  door: [0.9, 2.08, 0.09],
+  window: [1.45, 1.28, 0.1],
   small_item: [0.26, 0.24, 0.24],
 };
 
 const WALL_BACKED_CATS = new Set<ObjectCategory>([
   'bed',
   'desk',
+  'nightstand',
   'wardrobe',
+  'cabinet',
   'shelf',
   'sofa',
   'tv',
+  'fridge',
+  'washer',
 ]);
 
-// Hard filter blocking architectural / wall-mounted / floor-covering items from spawning as 3D boxes
+export const WALL_MOUNTED_CATS = new Set<ObjectCategory>(['window', 'door', 'ac']);
+
+// Hard filter blocking flat room surfaces / art / curtains / rugs (windows & doors are allowed as wall openings!)
 const ARCH_IGNORE_RE =
-  /窗户|窗帘|百叶窗|纱窗|玻璃窗|窗台|墙面|墙壁|白墙|天花板|吊顶|顶棚|地板|木地板|地砖|装饰画|挂画|壁画|油画|画框|相框|海报|地毯|踢脚线|window|curtain|blinds|wall|floor|ceiling|painting|poster|artwork|picture frame|rug|carpet/i;
-const ARCH_DOOR_OR_SHORT_RE = /^(?:木门|房门|入户门|推拉门|玻璃门|卧室门|门|窗|墙|door|frame)$/i;
+  /窗帘|百叶窗|纱窗|墙面|墙壁|白墙|天花板|吊顶|顶棚|地板|木地板|地砖|装饰画|挂画|壁画|油画|画框|相框|海报|地毯|踢脚线|阴影|反光|curtain|blinds|wall|floor|ceiling|painting|poster|artwork|picture frame|rug|carpet|shadow/i;
+const ARCH_SHORT_RE = /^(?:白墙|墙|地|顶|frame|wall)$/i;
 
 export function isIgnoredArchitecturalFeature(name: string, rawLabel?: string): boolean {
   const n = (name || '').trim();
   const r = (rawLabel || '').trim();
   if (!n && !r) return true;
-  // Never block cabinets/wardrobes like "双门衣柜"
-  const isCabinet = /衣柜|书柜|床头柜|橱柜|立柜|鞋柜|柜/.test(n);
-  if (!isCabinet && (ARCH_IGNORE_RE.test(n) || ARCH_DOOR_OR_SHORT_RE.test(n))) return true;
-  if (!isCabinet && r && (ARCH_IGNORE_RE.test(r) || ARCH_DOOR_OR_SHORT_RE.test(r))) return true;
+  if (/窗户|飘窗|落地窗|玻璃窗|房门|木门|卧室门|入户门|推拉门|^窗$|^门$|window|door/i.test(n)) {
+    return false;
+  }
+  const isCabinet = /衣柜|书柜|床头柜|橱柜|立柜|鞋柜|电视柜|斗柜|柜|冰箱/.test(n);
+  if (!isCabinet && (ARCH_IGNORE_RE.test(n) || ARCH_SHORT_RE.test(n))) return true;
+  if (!isCabinet && r && !/^(window|door|ac)$/i.test(r) && (ARCH_IGNORE_RE.test(r) || ARCH_SHORT_RE.test(r))) {
+    return true;
+  }
   return false;
 }
 
@@ -136,27 +407,38 @@ export function isValidObjectCategory(val: unknown): val is ObjectCategory {
 }
 
 export function isValidPlacement(val: unknown): val is ObjectPlacement {
-  return val === 'against_wall' || val === 'corner' || val === 'center' || val === 'on_surface';
+  return (
+    val === 'against_wall' ||
+    val === 'corner' ||
+    val === 'center' ||
+    val === 'on_surface' ||
+    val === 'on_wall'
+  );
 }
 
 export function isTabletopCategory(cat: ObjectCategory): boolean {
   return cat === 'monitor' || cat === 'laptop' || cat === 'lamp' || cat === 'small_item';
 }
 
+export function isWallMountedObject(category: ObjectCategory, name = ''): boolean {
+  if (category === 'window' || category === 'door') return true;
+  if (category === 'ac') return !/立式|柜机/.test(name);
+  return false;
+}
+
 /**
- * Enforces category & realistic physical dimensions for named furniture items
- * (e.g. "床头柜" stays compact table height 0.42–0.62m, "落地灯" stands on floor at 1.45–1.78m).
+ * Enforces category & realistic physical dimensions for named furniture/appliances/openings.
  */
 export function normalizeObjectCategoryAndSize(obj: FittedObject3D): FittedObject3D {
   const name = obj.name || '';
   if (/床头柜/.test(name)) {
-    obj.category = 'table';
+    obj.category = 'nightstand';
     obj.supportSurface = 'floor';
     obj.placement = obj.placement || 'against_wall';
     obj.size = [
-      Number(clamp(obj.size[0], 0.38, 0.56).toFixed(2)),
+      Number(clamp(obj.size[0], 0.38, 0.62).toFixed(2)),
       Number(clamp(obj.size[1], 0.44, 0.62).toFixed(2)),
-      Number(clamp(obj.size[2], 0.36, 0.5).toFixed(2)),
+      Number(clamp(obj.size[2], 0.34, 0.52).toFixed(2)),
     ];
     return obj;
   }
@@ -166,29 +448,44 @@ export function normalizeObjectCategoryAndSize(obj: FittedObject3D): FittedObjec
     obj.placement = 'corner';
     obj.position[1] = 0;
     obj.size = [
-      Number(clamp(obj.size[0], 0.28, 0.42).toFixed(2)),
+      Number(clamp(obj.size[0], 0.28, 0.44).toFixed(2)),
       Number(clamp(obj.size[1], 1.45, 1.78).toFixed(2)),
-      Number(clamp(obj.size[2], 0.28, 0.42).toFixed(2)),
+      Number(clamp(obj.size[2], 0.28, 0.44).toFixed(2)),
     ];
     return obj;
   }
-  if (/台灯/.test(name)) {
+  if (/台灯|床头灯/.test(name)) {
     obj.category = 'lamp';
     obj.supportSurface = 'tabletop';
     obj.placement = 'on_surface';
     obj.size = [
-      Number(clamp(obj.size[0], 0.18, 0.3).toFixed(2)),
-      Number(clamp(obj.size[1], 0.32, 0.5).toFixed(2)),
-      Number(clamp(obj.size[2], 0.18, 0.3).toFixed(2)),
+      Number(clamp(obj.size[0], 0.16, 0.3).toFixed(2)),
+      Number(clamp(obj.size[1], 0.3, 0.5).toFixed(2)),
+      Number(clamp(obj.size[2], 0.16, 0.3).toFixed(2)),
     ];
     return obj;
+  }
+  if (obj.category === 'ac' && /立式|柜机/.test(name)) {
+    obj.supportSurface = 'floor';
+    obj.placement = 'corner';
+    obj.position[1] = 0;
+    obj.size = [
+      Number(clamp(obj.size[0], 0.38, 0.56).toFixed(2)),
+      Number(clamp(obj.size[1], 1.65, 1.9).toFixed(2)),
+      Number(clamp(obj.size[2], 0.34, 0.48).toFixed(2)),
+    ];
+    return obj;
+  }
+  if (isWallMountedObject(obj.category, name)) {
+    obj.supportSurface = 'wall';
+    obj.placement = 'on_wall';
   }
 
   const def = DEFAULT_DIMS[obj.category];
   obj.size = [
-    Number(clamp(obj.size[0], def[0] * 0.65, def[0] * 1.35).toFixed(2)),
-    Number(clamp(obj.size[1], def[1] * 0.65, def[1] * 1.3).toFixed(2)),
-    Number(clamp(obj.size[2], def[2] * 0.65, def[2] * 1.35).toFixed(2)),
+    Number(clamp(obj.size[0], def[0] * 0.62, def[0] * 1.42).toFixed(2)),
+    Number(clamp(obj.size[1], def[1] * 0.62, def[1] * 1.35).toFixed(2)),
+    Number(clamp(obj.size[2], def[2] * 0.62, def[2] * 1.4).toFixed(2)),
   ];
   return obj;
 }
@@ -199,19 +496,28 @@ export interface VlmSpatialHints {
   estWidthM?: number;
   estDepthM?: number;
   estHeightM?: number;
+  color?: string;
+  confidence?: number;
 }
 
 export function parseVlmSpatialHints(item: Record<string, unknown>): VlmSpatialHints {
   const hints: VlmSpatialHints = {};
   const d = Number(item.distanceM);
-  if (Number.isFinite(d) && d >= 0.5 && d <= 6.8) hints.distanceM = Number(d.toFixed(2));
+  if (Number.isFinite(d) && d >= 0.45 && d <= 6.8) hints.distanceM = Number(d.toFixed(2));
   if (isValidPlacement(item.placement)) hints.placement = item.placement;
   const w = Number(item.estWidthM);
   if (Number.isFinite(w) && w >= 0.12 && w <= 3.2) hints.estWidthM = Number(w.toFixed(2));
   const dp = Number(item.estDepthM);
-  if (Number.isFinite(dp) && dp >= 0.12 && dp <= 3.2) hints.estDepthM = Number(dp.toFixed(2));
+  if (Number.isFinite(dp) && dp >= 0.08 && dp <= 3.2) hints.estDepthM = Number(dp.toFixed(2));
   const h = Number(item.estHeightM);
   if (Number.isFinite(h) && h >= 0.12 && h <= 3.2) hints.estHeightM = Number(h.toFixed(2));
+  if (typeof item.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(item.color.trim())) {
+    hints.color = item.color.trim().toLowerCase();
+  }
+  const conf = Number(item.confidence);
+  if (Number.isFinite(conf) && conf >= 0 && conf <= 1) {
+    hints.confidence = Number(conf.toFixed(2));
+  }
   return hints;
 }
 
@@ -594,13 +900,19 @@ export function clampObjectToRoom(obj: FittedObject3D, structure: RoomStructure)
 type WallSide = 'north' | 'south' | 'east' | 'west';
 
 export function snapTabletopObjects(objects: FittedObject3D[]): void {
-  const surfaces = objects.filter((o) => o.category === 'desk' || o.category === 'table');
+  const surfaces = objects.filter(
+    (o) =>
+      o.category === 'desk' ||
+      o.category === 'table' ||
+      o.category === 'nightstand' ||
+      o.category === 'cabinet'
+  );
   if (surfaces.length === 0) return;
 
   const grouped = new Map<FittedObject3D, FittedObject3D[]>();
 
   for (const obj of objects) {
-    // Floor lamps ("落地灯") stay on the floor!
+    if (obj.supportSurface === 'wall') continue;
     if (obj.category === 'lamp' && obj.supportSurface === 'floor') continue;
     const isTop =
       obj.supportSurface === 'tabletop' ||
@@ -667,18 +979,21 @@ export function snapTabletopObjects(objects: FittedObject3D[]): void {
 }
 
 function getMergeRadius(cat: ObjectCategory): number {
-  if (cat === 'bed') return 3.2; // max 1 bed in a bedroom
-  if (cat === 'desk') return 2.35; // merge desk sightings from opposite angles
-  if (cat === 'monitor') return 1.85; // merge duplicate monitor detections
-  if (cat === 'wardrobe' || cat === 'sofa' || cat === 'shelf') return 1.65;
-  if (cat === 'table') return 1.25;
-  if (cat === 'chair' || cat === 'plant' || cat === 'lamp') return 1.05;
+  if (cat === 'bed') return 3.2;
+  if (cat === 'desk') return 2.25;
+  if (cat === 'monitor' || cat === 'tv') return 1.8;
+  if (cat === 'wardrobe' || cat === 'sofa' || cat === 'shelf' || cat === 'cabinet') return 1.6;
+  if (cat === 'fridge' || cat === 'washer' || cat === 'ac') return 1.5;
+  if (cat === 'window' || cat === 'door') return 1.75;
+  if (cat === 'table' || cat === 'nightstand') return 1.2;
+  if (cat === 'chair' || cat === 'plant' || cat === 'lamp' || cat === 'fan') return 1.05;
   return 0.85;
 }
 
 /**
  * Intelligent spatial layout solver with strict inner-wall clamping (`WALL_INSET = 0.11m`),
- * inward-facing wall snapping, 10-pass 2D AABB collision separation, chair tucking, and tabletop spreading.
+ * architectural wall-mounted openings (windows, doors, wall ACs), inward-facing wall snapping,
+ * 10-pass 2D AABB collision separation, chair tucking, and tabletop spreading.
  */
 export function refineRoomLayout(
   objects: FittedObject3D[],
@@ -688,12 +1003,52 @@ export function refineRoomLayout(
   const halfD = structure.depth / 2;
   const snappedWall = new Map<FittedObject3D, WallSide>();
 
-  // Pass 1: Normalize dims + snap wall-backed floor furniture inside inner wall face
+  // Pass 1: Normalize dims + mount wall openings & snap wall-backed floor furniture
   for (const obj of objects) {
     normalizeObjectCategoryAndSize(obj);
     if (obj.supportSurface === 'tabletop') continue;
 
-    const isNightstand = obj.category === 'table' && obj.size[0] < 0.72 && obj.size[2] < 0.72;
+    const candidates: { side: WallSide; dist: number; rot: number }[] = [
+      { side: 'north', dist: obj.position[2] + halfD, rot: 0 },
+      { side: 'south', dist: halfD - obj.position[2], rot: Math.PI },
+      { side: 'east', dist: halfW - obj.position[0], rot: -Math.PI / 2 },
+      { side: 'west', dist: obj.position[0] + halfW, rot: Math.PI / 2 },
+    ];
+    candidates.sort((a, b) => a.dist - b.dist);
+    const best = candidates[0];
+
+    // Architectural wall-mounted objects (windows, doors, split ACs) mount flush onto inner wall face
+    if (obj.supportSurface === 'wall' || isWallMountedObject(obj.category, obj.name)) {
+      obj.supportSurface = 'wall';
+      obj.placement = 'on_wall';
+      obj.rotationY = best.rot;
+      const wallFaceInset = 0.085; // flush with inner wall face
+      const depthHalf = obj.size[2] * 0.5;
+      if (best.side === 'north') {
+        obj.position[2] = Number((-halfD + wallFaceInset + depthHalf * 0.4).toFixed(2));
+        obj.position[0] = Number(clamp(obj.position[0], -halfW + obj.size[0] * 0.5 + 0.18, halfW - obj.size[0] * 0.5 - 0.18).toFixed(2));
+      } else if (best.side === 'south') {
+        obj.position[2] = Number((halfD - wallFaceInset - depthHalf * 0.4).toFixed(2));
+        obj.position[0] = Number(clamp(obj.position[0], -halfW + obj.size[0] * 0.5 + 0.18, halfW - obj.size[0] * 0.5 - 0.18).toFixed(2));
+      } else if (best.side === 'east') {
+        obj.position[0] = Number((halfW - wallFaceInset - depthHalf * 0.4).toFixed(2));
+        obj.position[2] = Number(clamp(obj.position[2], -halfD + obj.size[0] * 0.5 + 0.18, halfD - obj.size[0] * 0.5 - 0.18).toFixed(2));
+      } else {
+        obj.position[0] = Number((-halfW + wallFaceInset + depthHalf * 0.4).toFixed(2));
+        obj.position[2] = Number(clamp(obj.position[2], -halfD + obj.size[0] * 0.5 + 0.18, halfD - obj.size[0] * 0.5 - 0.18).toFixed(2));
+      }
+      if (obj.category === 'door') {
+        obj.position[1] = 0;
+      } else if (obj.category === 'window') {
+        obj.position[1] = Number(clamp(structure.height * 0.34, 0.78, 1.02).toFixed(2));
+      } else if (obj.category === 'ac') {
+        obj.position[1] = Number(clamp(structure.height - obj.size[1] - 0.28, 1.85, 2.35).toFixed(2));
+      }
+      snappedWall.set(obj, best.side);
+      continue;
+    }
+
+    const isNightstand = obj.category === 'nightstand' || (obj.category === 'table' && obj.size[0] < 0.72 && obj.size[2] < 0.72);
     const prefersWall =
       WALL_BACKED_CATS.has(obj.category) ||
       obj.placement === 'against_wall' ||
@@ -705,15 +1060,6 @@ export function refineRoomLayout(
       clampObjectToRoom(obj, structure);
       continue;
     }
-
-    const candidates: { side: WallSide; dist: number; rot: number }[] = [
-      { side: 'north', dist: obj.position[2] + halfD, rot: 0 },
-      { side: 'south', dist: halfD - obj.position[2], rot: Math.PI },
-      { side: 'east', dist: halfW - obj.position[0], rot: -Math.PI / 2 },
-      { side: 'west', dist: obj.position[0] + halfW, rot: Math.PI / 2 },
-    ];
-    candidates.sort((a, b) => a.dist - b.dist);
-    const best = candidates[0];
 
     const shouldSnap =
       best.dist <= 1.2 || obj.placement === 'against_wall' || obj.placement === 'corner';
@@ -757,8 +1103,8 @@ export function refineRoomLayout(
     clampObjectToRoom(obj, structure);
   }
 
-  // Pass 2: 10-pass 2D AABB collision separation across ALL floor objects (zero overlaps!)
-  const floorObjs = objects.filter((o) => o.supportSurface !== 'tabletop');
+  // Pass 2: 10-pass 2D AABB collision separation across ALL floor objects (excluding tabletop & wall-mounted)
+  const floorObjs = objects.filter((o) => o.supportSurface === 'floor');
   const gap = 0.08;
 
   for (let iter = 0; iter < 10; iter++) {
@@ -840,12 +1186,11 @@ export function refineRoomLayout(
     }
   }
 
-  // Final wall-safety clamp on all floor objects
   for (const obj of floorObjs) {
     clampObjectToRoom(obj, structure);
   }
 
-  // Pass 4: Snap & spread tabletop items onto desk/table surfaces
+  // Pass 4: Snap & spread tabletop items onto desk/table/nightstand/cabinet surfaces
   snapTabletopObjects(objects);
   return objects;
 }
@@ -853,7 +1198,7 @@ export function refineRoomLayout(
 export function clusterAndFitObjects(
   candidates: Raw3DCandidate[],
   structure: RoomStructure,
-  maxObjects = 22
+  maxObjects = 24
 ): FittedObject3D[] {
   interface Cluster {
     members: Raw3DCandidate[];
@@ -906,7 +1251,8 @@ export function clusterAndFitObjects(
 
     const snappedYaw = Math.round(best.yaw / (Math.PI / 2)) * (Math.PI / 2);
     const isFloorLamp = /落地灯/.test(best.zhName || cl.zhName);
-    const tabletop = !isFloorLamp && (isTabletopCategory(cl.category) || best.placement === 'on_surface');
+    const wallMounted = isWallMountedObject(cl.category, best.zhName || cl.zhName);
+    const tabletop = !wallMounted && !isFloorLamp && (isTabletopCategory(cl.category) || best.placement === 'on_surface');
     const obj: FittedObject3D = {
       id: `obj-${idx + 1}`,
       name: best.zhName || cl.zhName,
@@ -919,9 +1265,11 @@ export function clusterAndFitObjects(
       frameFirstSeen: firstFrame,
       thumbnailUrl: best.cropDataUrl,
       note: best.note,
-      supportSurface: tabletop ? 'tabletop' : 'floor',
+      supportSurface: wallMounted ? 'wall' : tabletop ? 'tabletop' : 'floor',
       placement: best.placement,
       distanceM: best.distanceM,
+      observations: cl.members.length,
+      confirmed: cl.members.length >= 2 || best.score >= 0.76,
     };
     return clampObjectToRoom(normalizeObjectCategoryAndSize(obj), structure);
   });
@@ -933,7 +1281,7 @@ export function mergeFittedObjectIncremental(
   existing: FittedObject3D[],
   incoming: FittedObject3D,
   structure: RoomStructure,
-  maxObjects = 24
+  maxObjects = 26
 ): FittedObject3D[] {
   if (isIgnoredArchitecturalFeature(incoming.name, incoming.rawLabel)) {
     return existing;
@@ -949,6 +1297,8 @@ export function mergeFittedObjectIncremental(
     ...incoming,
     position: [...incoming.position] as [number, number, number],
     size: [...incoming.size] as [number, number, number],
+    observations: incoming.observations ?? 1,
+    confirmed: incoming.confirmed ?? incoming.confidence >= 0.78,
   });
 
   const radius = getMergeRadius(normalizedIncoming.category);
@@ -959,17 +1309,22 @@ export function mergeFittedObjectIncremental(
     const cur = next[i];
     const sameCat = cur.category === normalizedIncoming.category;
     const sameName = cur.name.trim() === normalizedIncoming.name.trim();
-    if (!sameCat && !sameName) continue;
-    // Always merge duplicate beds in a bedroom regardless of distance!
-    if (sameCat && cur.category === 'bed') {
-      matchIdx = i;
-      break;
-    }
     const dist = Math.hypot(
       cur.position[0] - normalizedIncoming.position[0],
       cur.position[2] - normalizedIncoming.position[2]
     );
-    const limit = sameName ? radius * 1.25 : radius;
+    // Also merge very close conflicting labels (within 0.48m on same supportSurface) to prevent ghost duplicates!
+    const closeSpatialDup =
+      dist < 0.48 &&
+      cur.supportSurface === normalizedIncoming.supportSurface &&
+      cur.supportSurface !== 'wall';
+    if (!sameCat && !sameName && !closeSpatialDup) continue;
+
+    if (sameCat && cur.category === 'bed') {
+      matchIdx = i;
+      break;
+    }
+    const limit = sameName ? radius * 1.25 : sameCat ? radius : 0.48;
     if (dist < limit && dist < bestDist) {
       bestDist = dist;
       matchIdx = i;
@@ -978,9 +1333,14 @@ export function mergeFittedObjectIncremental(
 
   if (matchIdx >= 0) {
     const cur = next[matchIdx];
-    const incomingBetter =
-      normalizedIncoming.confidence >= cur.confidence || cur.rawLabel === 'dfm_fallback';
-    const wNew = incomingBetter ? 0.45 : 0.25;
+    const curObs = cur.observations ?? 1;
+    const incObs = normalizedIncoming.observations ?? 1;
+    const totalObs = curObs + incObs;
+    const curScore = cur.confidence * (1 + Math.min(3, curObs) * 0.08);
+    const incScore = normalizedIncoming.confidence * (1 + Math.min(3, incObs) * 0.08);
+    const incomingBetter = incScore >= curScore || cur.rawLabel === 'dfm_fallback';
+
+    const wNew = incomingBetter ? 0.42 : 0.22;
     const wOld = 1 - wNew;
     cur.position[0] = Number((cur.position[0] * wOld + normalizedIncoming.position[0] * wNew).toFixed(2));
     cur.position[2] = Number((cur.position[2] * wOld + normalizedIncoming.position[2] * wNew).toFixed(2));
@@ -989,23 +1349,45 @@ export function mergeFittedObjectIncremental(
       Number((cur.size[1] * 0.65 + normalizedIncoming.size[1] * 0.35).toFixed(2)),
       Number((cur.size[2] * 0.65 + normalizedIncoming.size[2] * 0.35).toFixed(2)),
     ];
+    cur.observations = totalObs;
+    cur.confirmed = Boolean(cur.confirmed || normalizedIncoming.confirmed || totalObs >= 2);
+    cur.confidence = Number(
+      Math.min(0.99, Math.max(cur.confidence, normalizedIncoming.confidence) + (totalObs >= 2 ? 0.03 : 0)).toFixed(2)
+    );
+
     if (incomingBetter) {
       cur.name = normalizedIncoming.name;
       cur.category = normalizedIncoming.category;
       cur.rawLabel = normalizedIncoming.rawLabel;
-      cur.confidence = Number(Math.max(cur.confidence, normalizedIncoming.confidence).toFixed(2));
       if (normalizedIncoming.note) cur.note = normalizedIncoming.note;
       if (normalizedIncoming.thumbnailUrl) cur.thumbnailUrl = normalizedIncoming.thumbnailUrl;
       if (normalizedIncoming.placement) cur.placement = normalizedIncoming.placement;
       if (typeof normalizedIncoming.distanceM === 'number') cur.distanceM = normalizedIncoming.distanceM;
+      if (normalizedIncoming.primaryColor) cur.primaryColor = normalizedIncoming.primaryColor;
+      if (normalizedIncoming.accentColor) cur.accentColor = normalizedIncoming.accentColor;
       cur.supportSurface = normalizedIncoming.supportSurface;
-    } else if (!cur.thumbnailUrl && normalizedIncoming.thumbnailUrl) {
-      cur.thumbnailUrl = normalizedIncoming.thumbnailUrl;
+    } else {
+      if (!cur.thumbnailUrl && normalizedIncoming.thumbnailUrl) cur.thumbnailUrl = normalizedIncoming.thumbnailUrl;
+      if (!cur.primaryColor && normalizedIncoming.primaryColor) cur.primaryColor = normalizedIncoming.primaryColor;
+      if (!cur.accentColor && normalizedIncoming.accentColor) cur.accentColor = normalizedIncoming.accentColor;
     }
+
+    // Keep the richer scanned 3D local voxel cloud for real-geometry reconstruction
+    if (
+      normalizedIncoming.voxelPoints &&
+      normalizedIncoming.voxelPoints.length > (cur.voxelPoints?.length ?? 0)
+    ) {
+      cur.voxelPoints = normalizedIncoming.voxelPoints;
+    }
+
     normalizeObjectCategoryAndSize(cur);
-    clampObjectToRoom(cur, structure);
+    if (cur.supportSurface !== 'wall') {
+      clampObjectToRoom(cur, structure);
+    }
   } else if (next.length < maxObjects) {
-    clampObjectToRoom(normalizedIncoming, structure);
+    if (normalizedIncoming.supportSurface !== 'wall') {
+      clampObjectToRoom(normalizedIncoming, structure);
+    }
     next.push(normalizedIncoming);
   }
 
@@ -1206,15 +1588,23 @@ export async function reconstructAndFitRoom(
           halfD = structure.depth / 2;
         }
 
+        const unmatchedRefined: Record<string, unknown>[] = [];
         if (Array.isArray(vlmData.refinedObjects)) {
           for (const ref of vlmData.refinedObjects) {
             const target = fittedObjects.find((o) => o.id === ref.id);
-            if (!target) continue;
+            if (!target) {
+              unmatchedRefined.push(ref as Record<string, unknown>);
+              continue;
+            }
             if (ref.name) target.name = String(ref.name);
             if (isValidObjectCategory(ref.category)) {
               const cat: ObjectCategory = ref.category;
               target.category = cat;
-              target.supportSurface = isTabletopCategory(cat) ? 'tabletop' : 'floor';
+              target.supportSurface = isWallMountedObject(cat, target.name)
+                ? 'wall'
+                : isTabletopCategory(cat)
+                  ? 'tabletop'
+                  : 'floor';
               const def = DEFAULT_DIMS[cat];
               target.size = [def[0], def[1], def[2]];
             }
@@ -1223,8 +1613,11 @@ export async function reconstructAndFitRoom(
             if (sp.placement) {
               target.placement = sp.placement;
               if (sp.placement === 'on_surface') target.supportSurface = 'tabletop';
+              if (sp.placement === 'on_wall') target.supportSurface = 'wall';
             }
             if (typeof sp.distanceM === 'number') target.distanceM = sp.distanceM;
+            if (sp.color) target.primaryColor = sp.color;
+            if (typeof sp.confidence === 'number') target.confidence = Math.max(target.confidence, sp.confidence);
             if (sp.estWidthM || sp.estHeightM || sp.estDepthM) {
               target.size = [
                 sp.estWidthM ?? target.size[0],
@@ -1236,8 +1629,14 @@ export async function reconstructAndFitRoom(
           }
         }
 
-        if (Array.isArray(vlmData.extraItems)) {
-          for (const extra of vlmData.extraItems.slice(0, 8)) {
+        const extraItemsToPlace: Record<string, unknown>[] = [
+          ...(Array.isArray(vlmData.extraItems) ? vlmData.extraItems : []),
+          ...unmatchedRefined,
+        ];
+
+        if (extraItemsToPlace.length > 0) {
+          for (let ei = 0; ei < extraItemsToPlace.length && ei < 14; ei++) {
+            const extra = extraItemsToPlace[ei];
             const extraName = String(extra.name || '').trim();
             if (!extraName || isIgnoredArchitecturalFeature(extraName, String(extra.category || ''))) {
               continue;
@@ -1245,26 +1644,53 @@ export async function reconstructAndFitRoom(
             const cat: ObjectCategory = isValidObjectCategory(extra.category)
               ? extra.category
               : 'small_item';
-            const sp = parseVlmSpatialHints(extra as Record<string, unknown>);
-            const fIdx = Math.max(0, Math.min(frames.length - 1, Number(extra.frameIndex) || 0));
+            const sp = parseVlmSpatialHints(extra);
+            const rawFIdx = Number(extra.frameIndex);
+            const fallbackFIdx = Math.floor((ei * frames.length) / Math.max(1, extraItemsToPlace.length));
+            const fIdx = Math.max(
+              0,
+              Math.min(frames.length - 1, Number.isFinite(rawFIdx) ? rawFIdx : fallbackFIdx)
+            );
             const fr = frames[fIdx];
-            const rx = clamp(Number(extra.relativeX) || 0.5, 0.12, 0.88);
-            const ry = clamp(Number(extra.relativeY) || 0.55, 0.18, 0.88);
-            const mapD = getMedianDepthInBox(fr.depthMap, fr.depthWidth, fr.depthHeight, {
-              x: rx - 0.1,
-              y: ry - 0.1,
-              w: 0.2,
-              h: 0.2,
-            });
-            const fusedD =
-              typeof sp.distanceM === 'number' ? 0.55 * mapD + 0.45 * sp.distanceM : mapD;
+            const rx = clamp(Number(extra.relativeX) || 0.5, 0.08, 0.92);
+            const ry = clamp(Number(extra.relativeY) || 0.55, 0.1, 0.92);
+            const rw = clamp(Number(extra.relativeW) || 0.22, 0.06, 0.85);
+            const rh = clamp(Number(extra.relativeH) || 0.22, 0.06, 0.85);
+            const box = {
+              x: clamp(rx - rw * 0.5, 0.01, 0.96),
+              y: clamp(ry - rh * 0.5, 0.01, 0.96),
+              w: rw,
+              h: rh,
+            };
             const aspect = fr.keyframe.width / Math.max(1, fr.keyframe.height);
+            let frameRgba: Uint8ClampedArray | null = null;
+            try {
+              frameRgba = await sampleRgbaGrid(fr.keyframe.dataUrl, fr.depthWidth, fr.depthHeight);
+            } catch {
+              frameRgba = null;
+            }
+            const fgSample = sampleObjectForegroundStats(
+              fr.depthMap,
+              fr.depthWidth,
+              fr.depthHeight,
+              frameRgba,
+              fr.depthWidth,
+              fr.depthHeight,
+              box,
+              fr.pose,
+              aspect
+            );
+            const fusedD =
+              typeof sp.distanceM === 'number'
+                ? 0.55 * fgSample.depthM + 0.45 * sp.distanceM
+                : fgSample.depthM;
             const [ox, , oz] = unprojectPoint(rx, ry, fusedD, fr.pose, aspect);
-            const wx = clamp(ox * cosA - oz * sinA - cx, -halfW + 0.25, halfW - 0.25);
-            const wz = clamp(ox * sinA + oz * cosA - cz, -halfD + 0.25, halfD - 0.25);
+            const wx = clamp(ox * cosA - oz * sinA - cx, -halfW + 0.2, halfW - 0.2);
+            const wz = clamp(ox * sinA + oz * cosA - cz, -halfD + 0.2, halfD - 0.2);
             const def = DEFAULT_DIMS[cat];
             const isFloorLamp = /落地灯/.test(extraName);
-            const tabletop = !isFloorLamp && (isTabletopCategory(cat) || sp.placement === 'on_surface');
+            const wallMounted = isWallMountedObject(cat, extraName) || sp.placement === 'on_wall';
+            const tabletop = !wallMounted && !isFloorLamp && (isTabletopCategory(cat) || sp.placement === 'on_surface');
 
             fittedObjects.push(
               normalizeObjectCategoryAndSize({
@@ -1272,25 +1698,30 @@ export async function reconstructAndFitRoom(
                 name: extraName,
                 rawLabel: 'vlm_extra',
                 category: cat,
-                confidence: 0.86,
+                confidence: sp.confidence ?? 0.86,
                 position: [Number(wx.toFixed(2)), tabletop ? 0.75 : 0, Number(wz.toFixed(2))],
                 size: [
-                  sp.estWidthM ?? def[0],
-                  sp.estHeightM ?? def[1],
+                  sp.estWidthM ?? (fgSample.measuredWidthM ? 0.6 * def[0] + 0.4 * fgSample.measuredWidthM : def[0]),
+                  sp.estHeightM ?? (fgSample.measuredHeightM ? 0.65 * def[1] + 0.35 * fgSample.measuredHeightM : def[1]),
                   sp.estDepthM ?? def[2],
                 ],
                 rotationY: 0,
                 frameFirstSeen: fIdx,
-                note: '由云端 VLM 识别',
-                supportSurface: tabletop ? 'tabletop' : 'floor',
+                note: typeof extra.note === 'string' && extra.note.trim() ? extra.note.trim() : '云端空间语义识别',
+                supportSurface: wallMounted ? 'wall' : tabletop ? 'tabletop' : 'floor',
                 placement: sp.placement,
                 distanceM: Number(fusedD.toFixed(2)),
+                primaryColor: fgSample.primaryColor || sp.color,
+                accentColor: fgSample.accentColor || (fgSample.primaryColor && sp.color && sp.color !== fgSample.primaryColor ? sp.color : undefined),
+                observations: 1,
+                confirmed: (sp.confidence ?? 0.86) >= 0.74,
+                voxelPoints: fgSample.voxelPoints.length >= 6 ? fgSample.voxelPoints : undefined,
               })
             );
           }
         }
 
-        fittedObjects = deduplicateFittedObjects(fittedObjects, structure, 24);
+        fittedObjects = deduplicateFittedObjects(fittedObjects, structure, 26);
         pipelineMode +=
           settings.vlm.provider === 'builtin' ? ' + 内置云端视觉模型' : ' + 云端 VLM 语义增强';
       }

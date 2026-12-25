@@ -21,7 +21,7 @@ export default defineConfig({
     },
   },
   esbuild: {
-    minifyIdentifiers: false,
+    minifyIdentifiers: true,
     minifySyntax: true,
     minifyWhitespace: true,
   },
@@ -32,9 +32,9 @@ export default defineConfig({
     rollupOptions: {
       external: EXTERNAL_MODULES,
       output: {
-        entryFileNames: 'assets/app.js',
-        chunkFileNames: 'assets/[name].js',
-        assetFileNames: 'assets/[name][extname]',
+        entryFileNames: 'assets/app-[hash].js',
+        chunkFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash][extname]',
         manualChunks(id) {
           if (id.includes('/src/engine/visionAI')) return 'vision';
           if (id.includes('/src/engine/liveMapper')) return 'live-engine';
