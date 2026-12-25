@@ -13,7 +13,7 @@ import {
   type RawDetection,
 } from './inferenceProtocol';
 import { solveRoomBox } from './roomSolver';
-import { solveTarget } from './targetSolver';
+import { scanTarget } from './targetScan';
 import { DEPTH_MODEL_ID, DEPTH_MODEL_REVISION } from '../../shared/modelFiles.js';
 
 // Workers do not see the page's import map, so the library is addressed by its full URL
@@ -114,8 +114,8 @@ async function handle(req: InferenceRequest): Promise<{ result: unknown; transfe
       const result: RawDetection[] = found.map((d: any) => ({ label: d.label, score: d.score, box: d.box }));
       return { result };
     }
-    case 'solveTarget':
-      return { result: solveTarget(req.payload.views, req.payload.camera) };
+    case 'scanTarget':
+      return { result: scanTarget(req.payload.pictures, req.payload.camera) };
     case 'solve':
       return { result: solveRoomBox(req.payload.frames, req.payload.camera) };
   }

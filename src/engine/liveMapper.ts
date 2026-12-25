@@ -10,7 +10,7 @@ import type {
   ScanKeyframeSummary,
   ScanSettings,
 } from '../types';
-import { loadModel, modelStatus, runDepth, solveRoomInBackground, solveTargetInBackground } from './inference';
+import { loadModel, modelStatus, runDepth, solveRoomInBackground, scanTargetInBackground } from './inference';
 import { furnitureInFrame, fuseSightings, type RecognizedView } from './objectFusion';
 import { OrientationHistory } from './deviceOrientation';
 import {
@@ -47,8 +47,7 @@ import {
   type DepthFrame,
   type RoomSolution,
 } from './roomSolver';
-import { buildTargetScan, createTargetStructure, toTargetView, type TargetPicture, type TargetScan } from './targetScan';
-import { orbitSpan } from './targetSolver';
+import { createTargetStructure, findTargetByDepth, type TargetPicture, type TargetScan } from './targetScan';
 import {
   buildPlanarDfmMetricDepth,
   cropBoxFromCanvas,
@@ -146,6 +145,8 @@ interface ViewSlot {
   attempts: number;
   retryAt: number;
   reply: RecognitionReply | null;
+  /** Object scans: what stands in the middle of the picture by its depth. */
+  byDepth?: Sighting;
 }
 
 /** Reusable 2D canvas that is resized on demand. */
@@ -196,7 +197,6 @@ export class LiveRoomMapper {
   private solving = false;
   /** Set in object scans once the target has been measured. */
   private target: TargetScan | null = null;
-  private targetOrbit = 0;
   private targetPictures = 0;
   private framesAtLastSolve = 0;
 
@@ -774,18 +774,23 @@ export class LiveRoomMapper {
   }
 
   private targetViews(): TargetPicture[] {
-    const found = this.views.flatMap((v) =>
-      v.reply?.sightings.length
-        ? [{ frameIdx: v.frameIdx, pose: v.pose, aspect: v.aspect, sighting: v.reply.sightings[0], depth: v.aiFrame }]
-        : []
-    );
+    const viewScale = (recallViewScale() ?? UNKNOWN_CAMERA).scale;
+    const recognized = this.views.some((v) => v.reply?.sightings.length);
+    const found = this.views.flatMap((v) => {
+      const { frameIdx, pose, aspect, aiFrame: depth } = v;
+      const sighting = recognized
+        ? v.reply?.sightings[0]
+        : depth && (v.byDepth ??= findTargetByDepth(depth, pose, aspect, viewScale) ?? undefined);
+      return sighting ? [{ frameIdx, pose, aspect, sighting, depth }] : [];
+    });
     return pickEvenIndices(found.length, MAX_TARGET_VIEWS).map((i) => found[i]);
   }
 
   /** Measures the target again whenever another picture of it is ready. */
   private maybeSolveTarget(): void {
     if (!this.isTargetScan || this.solving || this.finishing) return;
-    const ready = this.views.filter((v) => v.reply?.sightings.length && v.depthState !== 'running').length;
+    // Depth and recognition of a view come at different times, and each adds something
+    const ready = this.views.reduce((n, v) => n + (v.aiFrame ? 1 : 0) + (v.reply?.sightings.length ? 100 : 0), 0);
     if (ready === this.targetPictures) return;
     const gen = this.generation;
     this.solving = true;
@@ -802,10 +807,9 @@ export class LiveRoomMapper {
     const pictures = this.targetViews();
     if (pictures.length === 0) return;
     try {
-      const solution = await solveTargetInBackground(pictures.map(toTargetView), recallViewScale() ?? UNKNOWN_CAMERA);
-      if (!solution || session !== this.sessionId) return;
-      this.target = buildTargetScan(pictures, solution);
-      this.targetOrbit = orbitSpan(solution.cameras.map((c) => Math.atan2(c.x, c.z)));
+      const target = await scanTargetInBackground(pictures, recallViewScale() ?? UNKNOWN_CAMERA);
+      if (!target || session !== this.sessionId) return;
+      this.target = target;
       this.structure = this.target.structure;
       this.objects = [this.target.object];
       this.cloudDirty = true;
@@ -1051,7 +1055,6 @@ export class LiveRoomMapper {
     this.measured = null;
     this.structure = this.isTargetScan ? createTargetStructure() : createDefaultRoomStructure();
     this.target = null;
-    this.targetOrbit = 0;
     this.targetPictures = 0;
     this.solving = false;
     this.framesAtLastSolve = 0;
@@ -1121,7 +1124,7 @@ export class LiveRoomMapper {
       yawDeg: Math.round((this.yaw / DEG + 360) % 360),
       pitchDeg: Math.round(this.pitch / DEG),
       coveragePct: this.isTargetScan
-        ? Math.min(100, Math.round((this.targetOrbit / (Math.PI * 1.7)) * 100))
+        ? Math.min(100, Math.round(((this.target?.orbit ?? 0) / (Math.PI * 1.7)) * 100))
         : Math.min(100, Math.round((this.visitedBins.size / COVERAGE_BINS) * 100)),
       targetFrame: this.targetFrame(),
       fps: Number(this.fps.toFixed(1)),

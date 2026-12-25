@@ -193,6 +193,12 @@ export function buildScannerAvatar(): THREE.Group {
  * subtle warm ivory/oak/slate clay material accents, dark architectural edge lines,
  * and grounded AO contact shadows.
  */
+/** Scooters, motorcycles and bicycles, told from cars by name or by how narrow and short they are. */
+function isTwoWheeler({ name, size: [w, , d] }: FittedObject3D): boolean {
+  if (/电动车|电瓶车|电单车|摩托|自行车|单车|踏板|两轮/.test(name)) return !/电动汽车|三轮|四轮/.test(name);
+  return Math.min(w, d) < 1.1 && Math.max(w, d) < 2.6;
+}
+
 export function buildParametricFurniture(
   obj: ExtendedFittedObject,
   isSelected: boolean,
@@ -399,6 +405,31 @@ export function buildParametricFurniture(
         addBox(pane[0], pane[1], 0.04, px, ((f + 0.52) / floors) * h * 0.97, d / 2, charcoalMat, 0, false);
       }
     }
+  } else if (obj.category === 'vehicle' && isTwoWheeler(obj)) {
+    const alongX = w >= d;
+    const [long, wide] = alongX ? [w, d] : [d, w];
+    const frame = new THREE.Group();
+    frame.rotation.y = alongX ? 0 : Math.PI / 2;
+    group.add(frame);
+    const add = (geometry: THREE.BufferGeometry, x: number, y: number, m: THREE.Material, turn: [number, number, number] = [0, 0, 0]) => {
+      const mesh = new THREE.Mesh(geometry, m);
+      mesh.position.set(x * long, y * h, 0);
+      mesh.rotation.set(...turn);
+      mesh.castShadow = true;
+      mesh.userData = { objectId: obj.id };
+      frame.add(mesh);
+    };
+    const body = Math.min(0.32, wide * 0.42);
+    const tyre = Math.min(h * 0.24, long * 0.17);
+    for (const x of [-0.5, 0.5]) {
+      add(new THREE.TorusGeometry(tyre * 0.8, tyre * 0.2, 10, 28), x - Math.sign(x) * (tyre / long), tyre / h, charcoalMat);
+    }
+    add(new THREE.BoxGeometry(long * 0.36, h * 0.09, body), 0.06, 0.26, ivoryMat);
+    add(new THREE.BoxGeometry(long * 0.36, h * 0.3, body * 0.9), -0.24, 0.5, ivoryMat);
+    add(new THREE.BoxGeometry(long * 0.38, h * 0.08, body), -0.22, 0.69, charcoalMat);
+    add(new THREE.BoxGeometry(long * 0.05, h * 0.6, body), 0.27, 0.54, ivoryMat, [0, 0, 0.25]);
+    add(new THREE.BoxGeometry(long * 0.08, h * 0.13, body * 0.8), 0.25, 0.87, slateMat);
+    add(new THREE.CylinderGeometry(0.018, 0.018, wide * 0.96, 12), 0.22, 0.95, charcoalMat, [Math.PI / 2, 0, 0]);
   } else if (obj.category === 'vehicle') {
     // The longer side runs from bumper to bumper
     const alongX = w >= d;

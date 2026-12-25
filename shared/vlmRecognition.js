@@ -638,7 +638,7 @@ export function buildTargetPrompt(knownObjects) {
   const [target] = Array.isArray(knownObjects) ? knownObjects : [];
   const task = target
     ? `用户正在绕着「${target}」拍摄。找出这张照片里的「${target}」；如果照片里没有它，objects 输出空数组。`
-    : '用户正在对准一个目标拍摄，目标可能是车、雕塑、长椅、设备、棚子、房子或楼房。找出这张照片里被对准的那一个目标，通常在画面中央。';
+    : '用户正在对准一个目标拍摄，目标可能是汽车、电动车、自行车、雕塑、长椅、设备、棚子、房子或楼房。找出这张照片里被对准的那一个目标，通常在画面中央。';
 
   return `${task}
 
@@ -647,9 +647,9 @@ export function buildTargetPrompt(knownObjects) {
 字段：
 - box_2d：[ymin, xmin, ymax, xmax]，0 到 1000 的整数，框住目标的全部可见部分，下边缘贴着它接触地面的位置。
 - name：具体的中文名，2 到 8 个字，如 白色轿车、石狮子、木长椅、三层居民楼。
-- category：只能是 building、vehicle、tree、object。房屋、楼房、亭子、棚子用 building；汽车、摩托车、自行车用 vehicle；树用 tree；其他用 object。
+- category：只能是 building、vehicle、tree、object。房屋、楼房、亭子、棚子用 building；汽车、电动车、摩托车、自行车用 vehicle；树用 tree；其他用 object。
 - confidence：把握程度，0 到 1。
-- estWidthM：这个目标最长的水平边实际有多长（米），按同类物体的常见尺寸判断。
+- estWidthM：这个目标最长的水平边实际有多长（米），按同类物体的常见尺寸判断，如两轮电动车约 1.8，轿车约 4.6。
 - estHeightM：这个目标实际有多高（米）；楼房按层数乘以 3 米估计。
 
 summary 用一句话描述目标。只输出 JSON：

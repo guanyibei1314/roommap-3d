@@ -476,8 +476,10 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   const cameraHint = (() => {
     if (cameraState === 'sim') return '模拟演示流运行中 · 正在实时生成 3D 点云与白模';
     if (isTargetScan) {
-      if (!settings.vlm.enabled) return '扫描室外物体需要云端识别，请先在设置里打开';
-      if (stats.targetFrame === 'missing') return '没认出目标，请把它放在画面中央';
+      if (stats.depthModel.state !== 'ready' && stats.objectCount === 0) return '正在准备深度模型，点云马上出来，先对准目标';
+      if (stats.targetFrame === 'missing') {
+        return stats.objectCount > 0 ? '没认出是什么，先按画面中央的东西建模，继续绕着走' : '没找到目标，请把它放在画面中央，脚下地面也拍到';
+      }
       if (stats.targetFrame === 'cut') return '目标没拍全，站远一点，脚下的地面也要拍到';
       if (stats.turningTooFast) return '走慢一点，画面糊了会测不准';
       if (stats.coveragePct >= 95) return '已经看到各个面，可以点「完成并保存」';

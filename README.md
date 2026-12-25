@@ -46,7 +46,7 @@
   - 三点建筑泥塑布光、墙厚与踢脚线、柔和落地接触阴影、随视角动态切墙、外圈 **宽 / 深 / 高** 3D 尺规、地面虚线距离尺，以及 **透视 / 俯视 / 内景** 一键视角切换。
 - **多模式输入与多格式导出**：除实时建图外，还支持上传扫房视频、现场引导拍照与多图拼建；扫描结果本地持久化存储在 IndexedDB，支持搜索定位、重命名、空间两点测距，以及导出 **`.GLB` / `.PLY` / `.JSON`**。
 
-- **室外物体 / 建筑模式**：在实时建图界面顶部切换。对准一辆车、一个棚子或一栋房子绕着走，云端视觉模型框出目标，再由地面接触线、拍摄角度和深度联合求出宽 × 深 × 高。需要云端识别；只拍到一面时深度是猜的，目标越远越高误差越大，界面会标注误差范围并可手动校准。
+- **室外物体 / 建筑模式**：在实时建图界面顶部切换。对准一辆车、一个棚子或一栋房子绕着走，云端视觉模型框出目标，再由地面接触线、拍摄角度和深度联合求出宽 × 深 × 高。电动车这类镂空的目标会按地面和深度把背景抠掉；云端没认出时先按画面中央的物体建模。只拍到一面时深度是猜的，目标越远越高误差越大，界面会标注误差范围并可手动校准。
 
 ### 技术架构
 
@@ -157,7 +157,7 @@ npx wrangler deploy
   - 3-point clay studio lighting, wall thickness & baseboards, grounded soft contact shadows, dynamic camera-facing wall cutaway, outer **Width / Depth / Height** 3D rulers, dashed floor distance lines, and one-tap **Iso / Top-Down / Interior** camera presets.
 - **Flexible Capture & Export**: Also supports scanning from recorded room videos, guided gyro photo capture, and multi-photo reconstruction. Persists scans locally in IndexedDB with semantic search, object renaming, 3D point-to-point distance measurement, and **`.GLB` / `.PLY` / `.JSON`** export.
 
-- **Outdoor Object / Building Mode**: Switch at the top of the live view, then walk around one car, shed or house. The cloud vision model finds it in each picture, and its width × depth × height are solved from where it meets the ground, the viewing angles and the depth. It needs cloud recognition. Seen from one side only, the depth is a guess, and errors grow with distance and height.
+- **Outdoor Object / Building Mode**: Switch at the top of the live view, then walk around one car, shed or house. The cloud vision model finds it in each picture, and its width × depth × height are solved from where it meets the ground, the viewing angles and the depth. Ground and background seen through thin targets such as scooters are removed, and if the cloud does not recognise the target, whatever stands in the middle of the picture is used. Seen from one side only, the depth is a guess, and errors grow with distance and height.
 
 ### Architecture
 
