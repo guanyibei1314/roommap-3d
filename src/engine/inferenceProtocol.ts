@@ -1,4 +1,5 @@
-import type { DisparityFrame, RoomSolution } from './roomSolver';
+import type { DepthFrame, RoomSolution, ViewScaleHint } from './roomSolver';
+import type { TargetSolution, TargetView } from './targetSolver';
 
 export interface ImagePayload {
   /** RGBA, row-major. */
@@ -8,7 +9,7 @@ export interface ImagePayload {
 }
 
 export interface DepthOutput {
-  /** Relative disparity, higher = closer. */
+  /** One over the distance in metres (higher = closer), up to a factor the room solver finds. */
   data: Float32Array;
   width: number;
   height: number;
@@ -32,7 +33,8 @@ export interface InferenceTasks {
   load: { request: { kind: ModelKind; hosts: string[] }; response: null };
   depth: { request: { image: ImagePayload }; response: DepthOutput };
   detect: { request: { image: ImagePayload; threshold: number }; response: RawDetection[] };
-  solve: { request: { frames: DisparityFrame[] }; response: RoomSolution | null };
+  solveTarget: { request: { views: TargetView[]; camera: ViewScaleHint }; response: TargetSolution | null };
+  solve: { request: { frames: DepthFrame[]; camera?: ViewScaleHint }; response: RoomSolution | null };
 }
 
 export type InferenceTask = keyof InferenceTasks;

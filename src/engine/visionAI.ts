@@ -17,7 +17,7 @@ export interface FrameVisionResult {
   keyframe: RawKeyframe;
   pose: CameraPose;
   depthMap: Float32Array; // depth in meters, provisional until the room size is solved
-  disparity?: Float32Array; // raw network output at depthWidth x depthHeight, absent without AI depth
+  inverseDepth?: Float32Array; // raw network output at depthWidth x depthHeight, absent without AI depth
   depthWidth: number;
   depthHeight: number;
   depthPreviewUrl: string;
@@ -60,8 +60,8 @@ const LABEL_MAP: Record<string, { zh: string; category: ObjectCategory }> = {
   vase: { zh: '花瓶摆件', category: 'small_item' },
   backpack: { zh: '双肩包', category: 'small_item' },
   handbag: { zh: '手提包', category: 'small_item' },
-  suitcase: { zh: '行李箱', category: 'wardrobe' },
-  refrigerator: { zh: '立柜/冰箱', category: 'wardrobe' },
+  suitcase: { zh: '行李箱', category: 'small_item' },
+  refrigerator: { zh: '冰箱', category: 'fridge' },
   microwave: { zh: '微波炉/电器', category: 'small_item' },
   lamp: { zh: '台灯', category: 'lamp' },
   wardrobe: { zh: '衣柜', category: 'wardrobe' },
@@ -552,7 +552,7 @@ export function detectForegroundClustersFromDepth(
 
 export interface AiDepthResult {
   /** Relative disparity straight from the network, the input for `solveRoomBox`. */
-  disparity: Float32Array;
+  inverseDepth: Float32Array;
   /** Metric depth under the assumption of a default-sized room. */
   depthMap: Float32Array;
   width: number;
@@ -568,7 +568,7 @@ export function toDepthResult(
 ): AiDepthResult | null {
   const { data: rawArr, width: tw, height: th } = output;
   const targetH = Math.max(72, Math.round(targetW / Math.max(0.45, aspect)));
-  const relDisp = new Float32Array(targetW * targetH);
+  const inverseDepth = new Float32Array(targetW * targetH);
 
   // Bilinear resampling for smooth gradients without grid stepping
   for (let y = 0; y < targetH; y++) {
@@ -589,16 +589,16 @@ export function toDepthResult(
       const v11 = rawArr[y1 * tw + x1];
       const top = v00 + (v10 - v00) * wx;
       const bot = v01 + (v11 - v01) * wx;
-      relDisp[y * targetW + x] = top + (bot - top) * wy;
+      inverseDepth[y * targetW + x] = top + (bot - top) * wy;
     }
   }
 
   const provisional = metricDepthFromRoom(
-    { pose, aspect, disparity: relDisp, width: targetW, height: targetH },
+    { pose, aspect, inverseDepth, width: targetW, height: targetH },
     ASSUMED_ROOM
   );
   if (!provisional) return null;
-  return { disparity: relDisp, depthMap: provisional.depth, width: targetW, height: targetH };
+  return { inverseDepth, depthMap: provisional.depth, width: targetW, height: targetH };
 }
 
 async function loadModels(
@@ -611,9 +611,9 @@ async function loadModels(
   const report = (percent: number, message: string) =>
     onProgress?.({ stage: 'loading_models', percent, message });
 
-  report(16, '正在加载深度模型 Depth Anything V2（首次约 26MB，之后本地缓存）...');
+  report(16, '正在加载深度模型 Depth Anything V2（首次约 27MB，之后本地缓存）...');
   const hasDepth = await loadModel('depth', settings, (pct) =>
-    report(16 + Math.round(pct * 0.12), `正在下载深度模型 ${pct}%（首次约 26MB，之后本地缓存）...`)
+    report(16 + Math.round(pct * 0.12), `正在下载深度模型 ${pct}%（首次约 27MB，之后本地缓存）...`)
   );
   // The cloud model recognises furniture far better, so the local detector only stands in for it
   let hasDetector = false;
@@ -802,7 +802,7 @@ export async function processKeyframesVision(
       keyframe: kf,
       pose,
       depthMap,
-      disparity: ai?.disparity,
+      inverseDepth: ai?.inverseDepth,
       depthWidth,
       depthHeight,
       depthPreviewUrl,

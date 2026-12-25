@@ -10,14 +10,22 @@ import type {
   ScanKeyframeSummary,
   ScanSettings,
 } from '../types';
-import { loadModel, modelStatus, runDepth, solveRoomInBackground } from './inference';
+import { loadModel, modelStatus, runDepth, solveRoomInBackground, solveTargetInBackground } from './inference';
 import { furnitureInFrame, fuseSightings, type RecognizedView } from './objectFusion';
 import { OrientationHistory } from './deviceOrientation';
-import { verticalFovDeg, yawDeltaFromFlow } from './panGeometry';
+import {
+  ViewAngleCalibrator,
+  pickEvenIndices,
+  recallViewScale,
+  rememberViewScale,
+  verticalFovDeg,
+  yawDeltaFromFlow,
+} from './panGeometry';
 import { averageRoomHint, describeRecognitionFailure, mostCommon } from './reconstruct';
 import {
   RECOGNITION_IMAGE_SIZE,
   recognizeImage,
+  recognizeTarget,
   type RecognitionReply,
   type Sighting,
 } from './recognition';
@@ -32,11 +40,15 @@ import {
 import {
   ASSUMED_ROOM,
   MAX_YAW_GAP,
+  UNKNOWN_CAMERA,
+  correctedPose,
   largestYawGap,
   metricDepthFromRoom,
-  type DisparityFrame,
+  type DepthFrame,
   type RoomSolution,
 } from './roomSolver';
+import { buildTargetScan, createTargetStructure, toTargetView, type TargetPicture, type TargetScan } from './targetScan';
+import { orbitSpan } from './targetSolver';
 import {
   buildPlanarDfmMetricDepth,
   cropBoxFromCanvas,
@@ -67,6 +79,9 @@ const LOOKING_DOWN_RAD = -24 * DEG;
 /** Furniture is not above this. */
 const LOOKING_UP_RAD = 22 * DEG;
 const MAX_VIEWS = 32;
+/** The top of a house is well above that. */
+const TARGET_LOOKING_UP_RAD = 50 * DEG;
+const MAX_TARGET_VIEWS = 12;
 /** Time to wait for a sharper picture while the camera stays in a sector. */
 const VIEW_SETTLE_MS = 700;
 /** A walking camera sees new things in directions it already covered. */
@@ -109,7 +124,7 @@ function nowMs(): number {
   return performance.now();
 }
 
-interface StoredAiFrame extends DisparityFrame {
+interface StoredAiFrame extends DepthFrame {
   rgba: Uint8ClampedArray;
   frameIdx: number;
 }
@@ -179,6 +194,10 @@ export class LiveRoomMapper {
   private measured: MeasuredRoom | null = null;
   private structure: RoomStructure = createDefaultRoomStructure();
   private solving = false;
+  /** Set in object scans once the target has been measured. */
+  private target: TargetScan | null = null;
+  private targetOrbit = 0;
+  private targetPictures = 0;
   private framesAtLastSolve = 0;
 
   private views: ViewSlot[] = [];
@@ -202,6 +221,8 @@ export class LiveRoomMapper {
 
   private prevGray: Float32Array | null = null;
   private prevGraySize = '';
+  private viewAngle = new ViewAngleCalibrator();
+  private viewAnchor: { gray: Float32Array; yaw: number } | null = null;
   private acceptedFrames = 0;
   private lastAccepted = { yaw: 0, pitch: 0, x: 0, z: 0 };
   private lastKeyframeYaw = 0;
@@ -233,7 +254,12 @@ export class LiveRoomMapper {
   }
 
   private get isPan(): boolean {
-    return this.settings.scanMotion === 'pan360';
+    return this.isTargetScan || this.settings.scanMotion === 'pan360';
+  }
+
+  /** Scanning one thing from the outside instead of a room from the inside. */
+  private get isTargetScan(): boolean {
+    return this.settings.liveTarget === 'object';
   }
 
   /** Room solution all stored frames are converted to metres with. */
@@ -321,6 +347,7 @@ export class LiveRoomMapper {
 
       const yawBefore = this.yaw;
       this.trackPose({ ...flow, shiftX }, sensor, flowW, flowH, fovDeg, aspect);
+      if (sensor && sensor.yaw !== null && !this.isTargetScan) this.calibrateViewAngle(gray, flowW, flowH, fovDeg, aspect);
       if (dtMs > 0) {
         const rate = (Math.abs(wrapAngle(this.yaw - yawBefore)) / DEG) * (1000 / dtMs);
         this.turnRateDps = this.turnRateDps * 0.5 + rate * 0.5;
@@ -362,7 +389,7 @@ export class LiveRoomMapper {
         this.appendTrajectoryPose(pose);
         this.maybeCaptureKeyframe(workCanvas, pose.frameIndex);
         // Only a stand-in: it paints the picture onto an empty default room
-        if (this.aiFrameCount === 0) {
+        if (this.aiFrameCount === 0 && !this.isTargetScan) {
           fuseDepthFrame(
             this.voxelCloud,
             { depthMap: planarDepth.map, rgba: flowRgba, width: flowW, height: flowH, pose, aspect, frameIdx: pose.frameIndex },
@@ -373,7 +400,7 @@ export class LiveRoomMapper {
       }
 
       this.pumpRecognition();
-      this.pumpDepth(isStatic ? undefined : { source, pose, aspect });
+      this.pumpDepth(isStatic || this.isTargetScan ? undefined : { source, pose, aspect });
       this.loadModels();
       this.emitUpdate();
     } finally {
@@ -406,6 +433,8 @@ export class LiveRoomMapper {
       this.pitch = clamp(this.pitch * 0.88 + (dy / flowH) * fovDeg * DEG * 0.42, -0.5, 0.4);
     }
 
+    // Where the camera stands around a target only comes out when the target is measured
+    if (this.isTargetScan) return;
     if (this.isPan) {
       // Phone is held at arm's length, so it sits ahead of the pivot along the view direction
       this.posX = -Math.sin(this.yaw) * 0.16;
@@ -418,6 +447,19 @@ export class LiveRoomMapper {
     this.posZ = clamp((this.posZ - Math.sin(this.yaw) * step + this.motionOffsetZ * 0.12) * 0.97, -2.2, 2.2);
   }
 
+  /** Compares the turn measured by the gyroscope with how far the picture moved. */
+  private calibrateViewAngle(gray: Float32Array, w: number, h: number, fovDeg: number, aspect: number): void {
+    const anchor = this.viewAnchor;
+    const turn = anchor && anchor.gray.length === gray.length ? wrapAngle(this.yaw - anchor.yaw) : Infinity;
+    if (this.viewAngle.wants(turn)) {
+      const shift = estimateHorizontalShift(anchor!.gray, gray, w, h);
+      this.viewAngle.add(turn, yawDeltaFromFlow(shift, w, fovDeg, aspect));
+    } else if (Math.abs(turn) < 0.3) {
+      return;
+    }
+    this.viewAnchor = { gray, yaw: this.yaw };
+  }
+
   /** Keeps this frame if it is the best picture so far of the direction the camera looks in. */
   private offerView(
     source: HTMLVideoElement | HTMLCanvasElement,
@@ -428,7 +470,7 @@ export class LiveRoomMapper {
     planarDepth: ViewSlot['planarDepth'],
     now: number
   ): void {
-    if (pose.pitch > LOOKING_UP_RAD) return;
+    if (pose.pitch > (this.isTargetScan ? TARGET_LOOKING_UP_RAD : LOOKING_UP_RAD)) return;
     const key = this.viewKey(pose);
     let slot = this.views.findLast((v) => v.key === key);
     if (slot && !this.isPan && slot.state === 'done' && now - slot.createdAt > WALK_VIEW_LIFETIME_MS) {
@@ -547,15 +589,24 @@ export class LiveRoomMapper {
     return { sightings, roomType: '', summary: '', roomHint: {} };
   }
 
+  private askForContents(v: ViewSlot): Promise<RecognitionReply> {
+    if (!this.useCloud) {
+      if (this.isTargetScan) throw new Error('扫描室外物体需要云端识别，请在设置里打开');
+      return this.recognizeLocally(v);
+    }
+    const picture = v.canvas.toDataURL('image/jpeg', 0.85);
+    return this.isTargetScan
+      ? recognizeTarget(this.settings.vlm, picture, this.replies().find((r) => r.sightings.length)?.sightings[0].name)
+      : recognizeImage(this.settings.vlm, picture, this.knownNames());
+  }
+
   private async recognize(v: ViewSlot): Promise<void> {
     const gen = this.generation;
     v.state = 'running';
     v.attempts++;
     this.recognitionInFlight++;
     try {
-      const reply = this.useCloud
-        ? await recognizeImage(this.settings.vlm, v.canvas.toDataURL('image/jpeg', 0.85), this.knownNames())
-        : await this.recognizeLocally(v);
+      const reply = await this.askForContents(v);
       if (gen !== this.generation) return;
       for (const s of reply.sightings) s.thumbnailUrl = cropBoxFromCanvas(v.canvas, s.box);
       v.reply = reply;
@@ -621,8 +672,9 @@ export class LiveRoomMapper {
       const result = toDepthResult(await runDepth(source, aspect), pose, aspect, w);
       if (gen !== this.generation) return;
       if (!result) throw new Error('深度结果无效');
-      const frame: StoredAiFrame = { pose, aspect, disparity: result.disparity, width: w, height: h, rgba, frameIdx };
-      this.addAiFrame(frame);
+      const frame: StoredAiFrame = { pose, aspect, inverseDepth: result.inverseDepth, width: w, height: h, rgba, frameIdx };
+      if (this.isTargetScan) this.aiFrameCount++;
+      else this.addAiFrame(frame);
       if (slot) {
         slot.aiFrame = frame;
         slot.depthState = 'done';
@@ -669,6 +721,7 @@ export class LiveRoomMapper {
 
   /** Measures the room while scanning, as soon as the camera has looked all the way around. */
   private maybeSolveRoom(): void {
+    if (this.isTargetScan) return;
     const frames = this.sortedAiFrames();
     if (this.solving || this.finishing || !this.isPan) return;
     if (frames.length < MIN_FRAMES_TO_SOLVE || frames.length < this.framesAtLastSolve + NEW_FRAMES_TO_RESOLVE) return;
@@ -690,7 +743,7 @@ export class LiveRoomMapper {
     try {
       const recognized = this.views.flatMap((v) => (v.reply ? [{ ...v, sightings: v.reply.sightings }] : []));
       const input = frames.map((f) => ({ ...f, furniture: furnitureInFrame(f, recognized) }));
-      return acceptRoomSolution(await solveRoomInBackground(input));
+      return acceptRoomSolution(await solveRoomInBackground(input, this.viewAngle.result() ?? recallViewScale()));
     } catch (err) {
       console.warn('Room measurement failed:', err);
       return null;
@@ -715,12 +768,54 @@ export class LiveRoomMapper {
       const { width, height } = v.aiFrame!;
       return { ...base, pose: metric.pose, depth: { map: metric.depth, width, height, isMeasured: true } };
     }
-    const pose = { ...v.pose, pitch: v.pose.pitch + this.solution.pitchOffset };
+    const pose = correctedPose(v.pose, this.solution);
     // Planar depth describes the default room only
     return { ...base, pose, depth: this.measured ? null : { ...v.planarDepth, isMeasured: false } };
   }
 
+  private targetViews(): TargetPicture[] {
+    const found = this.views.flatMap((v) =>
+      v.reply?.sightings.length
+        ? [{ frameIdx: v.frameIdx, pose: v.pose, aspect: v.aspect, sighting: v.reply.sightings[0], depth: v.aiFrame }]
+        : []
+    );
+    return pickEvenIndices(found.length, MAX_TARGET_VIEWS).map((i) => found[i]);
+  }
+
+  /** Measures the target again whenever another picture of it is ready. */
+  private maybeSolveTarget(): void {
+    if (!this.isTargetScan || this.solving || this.finishing) return;
+    const ready = this.views.filter((v) => v.reply?.sightings.length && v.depthState !== 'running').length;
+    if (ready === this.targetPictures) return;
+    const gen = this.generation;
+    this.solving = true;
+    this.targetPictures = ready;
+    void this.solveTargetNow().then(() => {
+      if (gen !== this.generation) return;
+      this.solving = false;
+      this.afterBackgroundStep();
+    });
+  }
+
+  private async solveTargetNow(): Promise<void> {
+    const session = this.sessionId;
+    const pictures = this.targetViews();
+    if (pictures.length === 0) return;
+    try {
+      const solution = await solveTargetInBackground(pictures.map(toTargetView), recallViewScale() ?? UNKNOWN_CAMERA);
+      if (!solution || session !== this.sessionId) return;
+      this.target = buildTargetScan(pictures, solution);
+      this.targetOrbit = orbitSpan(solution.cameras.map((c) => Math.atan2(c.x, c.z)));
+      this.structure = this.target.structure;
+      this.objects = [this.target.object];
+      this.cloudDirty = true;
+    } catch (err) {
+      console.warn('Target measurement failed:', err);
+    }
+  }
+
   private rebuildObjects(): void {
+    if (this.isTargetScan) return;
     const views = this.views.filter((v) => v.reply).map((v) => this.toRecognizedView(v));
     this.objects = fuseSightings(views, {
       room: this.solution.box,
@@ -733,6 +828,7 @@ export class LiveRoomMapper {
 
   /** Continues whatever is left to do after a background result came in. */
   private afterBackgroundStep(): void {
+    this.maybeSolveTarget();
     this.pumpRecognition();
     this.pumpDepth();
     this.emitUpdate();
@@ -760,6 +856,7 @@ export class LiveRoomMapper {
   }
 
   private exportCloud(): PointCloudData {
+    if (this.target) return this.target.pointCloud;
     const { box } = this.solution;
     const { width, depth } = this.structure;
     return this.voxelCloud.exportTransformed(
@@ -774,6 +871,7 @@ export class LiveRoomMapper {
   }
 
   private exportTrajectory(): CameraPose[] {
+    if (this.isTargetScan) return this.target?.trajectory ?? [];
     const { box } = this.solution;
     const cos = Math.cos(box.rotation);
     const sin = Math.sin(box.rotation);
@@ -798,6 +896,7 @@ export class LiveRoomMapper {
   }
 
   private roomType(): string {
+    if (this.isTargetScan) return this.target?.object.name ?? '室外物体';
     return mostCommon(this.replies().map((r) => r.roomType)) || '室内房间';
   }
 
@@ -806,6 +905,7 @@ export class LiveRoomMapper {
   }
 
   private pipelineLabel(): string {
+    if (this.isTargetScan) return '室外物体测量 · 地面与拍摄角度 + AI深度 + 云端识别';
     const depth =
       this.depthEngine() === 'dfm_planar' ? '平面光流DfM' : this.measured ? 'AI深度' : 'AI深度(未能测出尺寸)';
     const cloud = this.settings.vlm.provider === 'builtin' ? '内置云端视觉模型' : '云端 VLM';
@@ -889,6 +989,12 @@ export class LiveRoomMapper {
     // A depth result still in the worker would only delay the measurement behind it
     this.generation = gen + 1;
 
+    if (this.isTargetScan) {
+      await this.solveTargetNow();
+      return this.buildResult(title);
+    }
+    const viewScale = this.viewAngle.result();
+    if (viewScale) rememberViewScale(viewScale);
     const room = await this.solveRoom(this.sortedAiFrames());
     if (room ?? this.measured) this.applyRoom((room ?? this.measured)!, 1);
     else this.rebuildObjects();
@@ -905,7 +1011,9 @@ export class LiveRoomMapper {
       title,
       createdAt: Date.now(),
       roomType: this.roomType(),
-      summary: `实时采集 ${this.acceptedFrames} 帧、融合 ${pointCloud.count.toLocaleString()} 个体素点云，识别出 ${this.objects.length} 件家具和物品。`,
+      summary: this.isTargetScan
+        ? this.targetSummary()
+        : `实时采集 ${this.acceptedFrames} 帧、融合 ${pointCloud.count.toLocaleString()} 个体素点云，识别出 ${this.objects.length} 件家具和物品。`,
       pipelineMode: this.pipelineLabel(),
       vlmError: missing
         ? describeRecognitionFailure(replies.length, asked, this.lastError ?? '扫描结束时识别结果尚未返回')
@@ -916,7 +1024,15 @@ export class LiveRoomMapper {
       objects: this.objects,
       keyframes: this.keyframes,
     };
+    if (this.isTargetScan) return result;
     return applyVlmRoomHint(result, averageRoomHint(replies.map((r) => r.roomHint)));
+  }
+
+  private targetSummary(): string {
+    if (!this.target) return '没有在画面里认出目标。请站远一点，让整个目标和它脚下的地面都拍进画面再试。';
+    const { name, size } = this.target.object;
+    const seen = this.targetViews().length;
+    return `${name}：约宽 ${size[0]} m、深 ${size[2]} m、高 ${size[1]} m，由 ${seen} 个角度的照片算出。`;
   }
 
   /** Drops everything collected and starts over. */
@@ -933,7 +1049,10 @@ export class LiveRoomMapper {
     this.aiFrames.clear();
     this.aiFrameCount = 0;
     this.measured = null;
-    this.structure = createDefaultRoomStructure();
+    this.structure = this.isTargetScan ? createTargetStructure() : createDefaultRoomStructure();
+    this.target = null;
+    this.targetOrbit = 0;
+    this.targetPictures = 0;
     this.solving = false;
     this.framesAtLastSolve = 0;
 
@@ -950,6 +1069,8 @@ export class LiveRoomMapper {
     this.keyframes = [];
     this.visitedBins.clear();
     this.prevGray = null;
+    this.viewAngle = new ViewAngleCalibrator();
+    this.viewAnchor = null;
     this.acceptedFrames = 0;
     this.lastAccepted = { yaw: 0, pitch: 0, x: 0, z: 0 };
     this.lastKeyframeYaw = 0;
@@ -972,6 +1093,17 @@ export class LiveRoomMapper {
     this.emitUpdate();
   }
 
+  /** How the target sat in the last picture it was looked for in. */
+  private targetFrame(): LiveMapperStats['targetFrame'] {
+    if (!this.isTargetScan) return undefined;
+    const last = this.views.findLast((v) => v.reply);
+    if (!last) return undefined;
+    const box = last.reply!.sightings[0]?.box;
+    if (!box) return 'missing';
+    const cut = box.x < 0.02 || box.y < 0.02 || box.x + box.w > 0.98 || box.y + box.h > 0.98;
+    return cut ? 'cut' : 'whole';
+  }
+
   private vlmStatus(): LiveMapperStats['vlmStatus'] {
     if (this.recognitionInFlight > 0) return 'analyzing';
     if (this.consecutiveFailures > 0) return 'error';
@@ -988,7 +1120,10 @@ export class LiveRoomMapper {
       vlmLastError: this.lastError,
       yawDeg: Math.round((this.yaw / DEG + 360) % 360),
       pitchDeg: Math.round(this.pitch / DEG),
-      coveragePct: Math.min(100, Math.round((this.visitedBins.size / COVERAGE_BINS) * 100)),
+      coveragePct: this.isTargetScan
+        ? Math.min(100, Math.round((this.targetOrbit / (Math.PI * 1.7)) * 100))
+        : Math.min(100, Math.round((this.visitedBins.size / COVERAGE_BINS) * 100)),
+      targetFrame: this.targetFrame(),
       fps: Number(this.fps.toFixed(1)),
       depthEngine: this.depthEngine(),
       depthModel: this.usesModels ? modelStatus('depth') : { state: 'idle', progress: 0 },

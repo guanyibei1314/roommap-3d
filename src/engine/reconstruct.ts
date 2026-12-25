@@ -9,7 +9,7 @@ import {
   measureRoom,
   visibleTopY,
 } from './roomFitter';
-import { ASSUMED_ROOM, metricDepthFromRoom, type DisparityFrame } from './roomSolver';
+import { ASSUMED_ROOM, metricDepthFromRoom, type DepthFrame } from './roomSolver';
 import { cropBoxFromCanvas, loadImageToCanvas, type FrameVisionResult } from './visionAI';
 import { isCloudVlmConfigured } from './vlmRequest';
 import { VoxelPointCloud } from './voxelCloud';
@@ -38,12 +38,12 @@ function aspectOf(fr: FrameVisionResult): number {
   return fr.keyframe.width / Math.max(1, fr.keyframe.height);
 }
 
-function toDisparityFrame(fr: FrameVisionResult): DisparityFrame | null {
-  if (!fr.disparity) return null;
+function toDepthFrame(fr: FrameVisionResult): DepthFrame | null {
+  if (!fr.inverseDepth) return null;
   return {
     pose: fr.pose,
     aspect: aspectOf(fr),
-    disparity: fr.disparity,
+    inverseDepth: fr.inverseDepth,
     width: fr.depthWidth,
     height: fr.depthHeight,
   };
@@ -132,8 +132,8 @@ export async function reconstructAndFitRoom(
     .map((fr) => ({ pose: fr.pose, aspect: aspectOf(fr), sightings: sightingsOf(fr) }));
   const measured = measureRoom(
     inputFrames
-      .map(toDisparityFrame)
-      .filter((f): f is DisparityFrame => f !== null)
+      .map(toDepthFrame)
+      .filter((f): f is DepthFrame => f !== null)
       .map((f) => ({ ...f, furniture: furnitureInFrame(f, recognized) })),
     settings.scanMotion
   );
@@ -142,7 +142,7 @@ export async function reconstructAndFitRoom(
   const frames = !measured
     ? inputFrames
     : inputFrames.flatMap((fr) => {
-        const source = toDisparityFrame(fr);
+        const source = toDepthFrame(fr);
         const metric = source && metricDepthFromRoom(source, measured.solution);
         return metric ? [{ ...fr, depthMap: metric.depth, pose: metric.pose }] : [];
       });
@@ -193,7 +193,7 @@ export async function reconstructAndFitRoom(
         map: fr.depthMap,
         width: fr.depthWidth,
         height: fr.depthHeight,
-        isMeasured: fr.disparity !== undefined,
+        isMeasured: fr.inverseDepth !== undefined,
       },
       sightings: sightingsOf(fr),
     }));

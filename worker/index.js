@@ -8,9 +8,8 @@ import {
 } from '../shared/vlmGuards.js';
 import {
   MAX_REPLY_TOKENS,
-  buildRecognitionPrompt,
   extractJsonObject,
-  normalizeRecognitionReply,
+  recognitionTask,
   parseImageInput,
   runGeminiVlm,
   runOpenAiCompatibleVlm,
@@ -100,7 +99,7 @@ async function runWorkersAiModel(env, modelId, prompt, dataUri) {
     {
       role: 'system',
       content:
-        '你是一个精准的室内三维语义视觉识别助手。始终仅返回一个合法的 JSON 对象，不要包含任何解释文字或 Markdown 标记。',
+        '你是一个精准的三维语义视觉识别助手。始终仅返回一个合法的 JSON 对象，不要包含任何解释文字或 Markdown 标记。',
     },
     {
       role: 'user',
@@ -262,13 +261,14 @@ export default {
         }
 
         const body = await readJsonBody(request);
-        const { provider, apiKey, baseUrl, model, frameBase64, knownObjects } = body || {};
+        const { provider, apiKey, baseUrl, model, frameBase64, knownObjects, scene } = body || {};
         if (!frameBase64 || typeof frameBase64 !== 'string') {
           return jsonResponse({ error: '缺少画面图像数据 (frameBase64)' }, 400);
         }
         const image = parseImageInput(frameBase64);
         assertImageAllowed(image);
-        const prompt = buildRecognitionPrompt(sanitizeKnownNames(knownObjects));
+        const task = recognitionTask(scene);
+        const prompt = task.buildPrompt(sanitizeKnownNames(knownObjects));
 
         const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
         const customModel = typeof model === 'string' ? model.trim() : '';
@@ -298,7 +298,7 @@ export default {
         }
 
         requireParsedReply(parsed);
-        return jsonResponse(normalizeRecognitionReply(parsed, effectiveProvider, usedModel));
+        return jsonResponse(task.normalize(parsed, effectiveProvider, usedModel));
       } catch (err) {
         const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
         console.error(

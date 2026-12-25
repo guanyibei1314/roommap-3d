@@ -30,7 +30,13 @@ export class VoxelPointCloud {
   private count = 0;
   private skipBeforePrune = 0;
 
-  constructor(voxelSize = 0.045, maxVoxels = 52000) {
+  /** Points further out are dropped as mistakes, and heights are capped, to suit a room or `extent`. */
+  private readonly limits: { side: number; low: number; high: number; top: number };
+
+  constructor(voxelSize = 0.045, maxVoxels = 52000, extent?: { side: number; height: number }) {
+    this.limits = extent
+      ? { side: extent.side, low: 0, high: extent.height, top: extent.height }
+      : { side: 16, low: -1.5, high: 6.5, top: 2.65 };
     this.voxelSize = Math.max(0.015, voxelSize);
     this.invVoxelSize = 1 / this.voxelSize;
     this.maxVoxels = Math.max(4000, maxVoxels);
@@ -71,10 +77,10 @@ export class VoxelPointCloud {
       !Number.isFinite(x) ||
       !Number.isFinite(y) ||
       !Number.isFinite(z) ||
-      Math.abs(x) > 16 ||
-      Math.abs(z) > 16 ||
-      y < -1.5 ||
-      y > 6.5
+      Math.abs(x) > this.limits.side ||
+      Math.abs(z) > this.limits.side ||
+      y < this.limits.low ||
+      y > this.limits.high
     ) {
       return;
     }
@@ -321,10 +327,10 @@ export class VoxelPointCloud {
             continue;
           }
         }
-        py = Math.max(0, Math.min(clip ? clip.maxY : 2.65, py));
+        py = Math.max(0, Math.min(clip ? clip.maxY : this.limits.top, py));
       } else {
         px = this.pos[s3];
-        py = Math.max(0, Math.min(2.65, this.pos[s3 + 1]));
+        py = Math.max(0, Math.min(this.limits.top, this.pos[s3 + 1]));
         pz = this.pos[s3 + 2];
       }
       const d3 = outCount * 3;

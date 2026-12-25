@@ -21,6 +21,19 @@ export function describeRoomSize(
   isDemo: boolean | undefined
 ): RoomSizeStatus | null {
   if (isDemo) return null;
+  if (structure.kind === 'object' && structure.sizeSource !== 'user') {
+    if (structure.sizeSource !== 'depth') {
+      return { label: '还没有测出目标的尺寸', unmeasured: true, warn: true };
+    }
+    const errorPct = structure.sizeErrorPct ?? 25;
+    return {
+      label:
+        `按地面和拍摄角度估算，误差约 ±${errorPct}%` +
+        (structure.depthObserved ? '' : '；只拍到一面，深度是猜的，绕着走才能测出'),
+      unmeasured: false,
+      warn: errorPct >= 25 || !structure.depthObserved,
+    };
+  }
   switch (structure.sizeSource) {
     case 'user':
       return { label: '已按你输入的实际尺寸校准', unmeasured: false, warn: false };
@@ -51,6 +64,13 @@ export function parseRoomDimension(text: string, min: number, max: number): numb
   if (!trimmed) return null;
   const value = Number(trimmed);
   return Number.isFinite(value) && value >= min && value <= max ? value : null;
+}
+
+/** Sizes the user may enter: rooms have a sensible range, other things can be of any size. */
+export function sizeLimits(structure: RoomStructure): { side: [number, number]; height: [number, number] } {
+  return structure.kind === 'object'
+    ? { side: [0.1, 200], height: [0.1, 200] }
+    : { side: [MIN_ROOM_SIDE_M, MAX_ROOM_SIDE_M], height: [MIN_ROOM_HEIGHT_M, MAX_ROOM_HEIGHT_M] };
 }
 
 export type ResizableScan = Pick<

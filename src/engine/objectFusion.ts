@@ -4,9 +4,12 @@ import {
   DEFAULT_DIMS,
   getMedianDepthInBox,
   isTabletopCategory,
+  isStandingAirConditioner,
+  maxHeight,
   maxWidth,
   normalizeObjectCategoryAndSize,
   refineRoomLayout,
+  trustInMeasuredSize,
   unprojectPoint,
 } from './roomFitter';
 import type { RoomBox } from './roomSolver';
@@ -73,7 +76,9 @@ const SURE_CONFIDENCE = 0.8;
 const LOOKALIKES: ObjectCategory[][] = [
   ['desk', 'table'],
   ['tv', 'monitor', 'laptop'],
-  ['wardrobe', 'shelf'],
+  ['wardrobe', 'shelf', 'cabinet'],
+  ['wardrobe', 'fridge'],
+  ['cabinet', 'washer', 'table'],
   ['table', 'shelf'],
   ['chair', 'sofa'],
   ['sofa', 'bed'],
@@ -123,7 +128,8 @@ function frontDistance(
   }
   // Where the object meets the floor fixes its distance by camera height alone
   let fromFloor: number | null = null;
-  if (!isTabletop(s) && y + h < 1 - EDGE && elevation.min < -0.16) {
+  const hangs = s.category === 'ac' && !isStandingAirConditioner(s.name);
+  if (!hangs && !isTabletop(s) && y + h < 1 - EDGE && elevation.min < -0.16) {
     fromFloor = clamp(pose.position[1] / Math.tan(-elevation.min), 0.3, 8);
   }
 
@@ -428,8 +434,12 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
   const seenWidth = 2 * distance * Math.tan(Math.min(1.2, angularWidth / 2));
   const seenHeight =
     distance * (Math.tan(clamp(best.elevation.max, -1.2, 1.2)) - Math.tan(clamp(best.elevation.min, -1.2, 1.2)));
-  const width = 0.4 * def[0] + 0.6 * clamp(seenWidth, def[0] * 0.65, maxWidth(category));
-  const height = 0.65 * def[1] + 0.35 * clamp(seenHeight, def[1] * 0.65, def[1] * 1.3);
+  const trust = trustInMeasuredSize(category);
+  const width =
+    (1 - trust.width) * def[0] + trust.width * clamp(seenWidth, def[0] * 0.65, maxWidth(category));
+  const height =
+    (1 - trust.height) * def[1] + trust.height * clamp(seenHeight, def[1] * 0.5, maxHeight(category));
+  const bottom = views[best.viewIdx].pose.position[1] + distance * Math.tan(clamp(best.elevation.min, -1.2, 1.2));
 
   const { room } = options;
   const cos = Math.cos(room.rotation);
@@ -446,7 +456,7 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
     rawLabel: best.sighting.rawLabel,
     category,
     confidence: Number(clamp(1 - doubt, 0.3, 0.98).toFixed(2)),
-    position: [Number(x.toFixed(2)), tabletop ? 0.75 : 0, Number(z.toFixed(2))],
+    position: [Number(x.toFixed(2)), tabletop ? 0.75 : category === 'ac' ? Number(bottom.toFixed(2)) : 0, Number(z.toFixed(2))],
     size: [Number(width.toFixed(2)), Number(height.toFixed(2)), def[2]],
     rotationY: Math.round((bearing - room.rotation) / (Math.PI / 2)) * (Math.PI / 2),
     frameFirstSeen: firstFrame,

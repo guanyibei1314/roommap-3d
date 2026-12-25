@@ -17,6 +17,10 @@ const VALID_CATEGORIES = new Set([
   'sofa',
   'wardrobe',
   'shelf',
+  'cabinet',
+  'fridge',
+  'washer',
+  'ac',
   'tv',
   'monitor',
   'laptop',
@@ -36,9 +40,20 @@ const CATEGORY_ALIASES = {
   nightstand: 'table',
   workstation: 'desk',
   closet: 'wardrobe',
-  cabinet: 'wardrobe',
-  cupboard: 'wardrobe',
-  dresser: 'wardrobe',
+  cupboard: 'cabinet',
+  dresser: 'cabinet',
+  sideboard: 'cabinet',
+  tv_stand: 'cabinet',
+  tv_cabinet: 'cabinet',
+  shoe_cabinet: 'cabinet',
+  chest_of_drawers: 'cabinet',
+  refrigerator: 'fridge',
+  freezer: 'fridge',
+  washing_machine: 'washer',
+  dryer: 'washer',
+  dishwasher: 'washer',
+  air_conditioner: 'ac',
+  air_conditioning: 'ac',
   bookcase: 'shelf',
   bookshelf: 'shelf',
   rack: 'shelf',
@@ -136,6 +151,10 @@ const CATEGORY_DIM_BOUNDS = {
   sofa: { w: [1.1, 3.0], d: [0.7, 1.15], h: [0.68, 1.05] },
   wardrobe: { w: [0.7, 2.6], d: [0.45, 0.75], h: [1.7, 2.45] },
   shelf: { w: [0.5, 1.8], d: [0.25, 0.55], h: [0.85, 2.25] },
+  cabinet: { w: [0.4, 2.4], d: [0.25, 0.65], h: [0.35, 1.45] },
+  fridge: { w: [0.45, 1.0], d: [0.5, 0.8], h: [0.8, 2.0] },
+  washer: { w: [0.45, 0.7], d: [0.45, 0.7], h: [0.7, 1.1] },
+  ac: { w: [0.35, 1.2], d: [0.18, 0.5], h: [0.25, 1.9] },
   tv: { w: [0.8, 1.9], d: [0.12, 0.35], h: [0.5, 1.15] },
   monitor: { w: [0.45, 0.9], d: [0.12, 0.3], h: [0.32, 0.6] },
   laptop: { w: [0.28, 0.45], d: [0.2, 0.32], h: [0.12, 0.3] },
@@ -178,8 +197,9 @@ function normalizeCategory(raw) {
   const key = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
   if (VALID_CATEGORIES.has(key)) return key;
   if (CATEGORY_ALIASES[key]) return CATEGORY_ALIASES[key];
+  const words = key.split('_');
   for (const cat of VALID_CATEGORIES) {
-    if (key.includes(cat)) return cat;
+    if (words.includes(cat)) return cat;
   }
   return 'small_item';
 }
@@ -188,7 +208,11 @@ function resolveCategoryWithName(rawCategory, name) {
   const s = String(name || '').trim().toLowerCase();
   if (isNightstandName(s)) return 'table';
   if (isFloorLampName(s) || s.includes('台灯') || s.includes('床头灯')) return 'lamp';
-  if (s.includes('衣柜') || s.includes('衣橱')) return 'wardrobe';
+  if (/衣柜|衣橱|高柜|顶天立地/.test(s)) return 'wardrobe';
+  if (/冰箱|冰柜|冷柜/.test(s)) return 'fridge';
+  if (/洗衣机|烘干机|干衣机|洗碗机/.test(s)) return 'washer';
+  if (/空调(?!遥控|被|扇)/.test(s)) return 'ac';
+  if (/电视柜|鞋柜|餐边柜|斗柜|斗橱|抽屉柜|边柜|矮柜|地柜|文件柜|酒柜|橱柜|浴室柜/.test(s)) return 'cabinet';
   if (s.includes('书架') || s.includes('书柜') || s.includes('置物架') || s.includes('展示架')) return 'shelf';
   if (s.includes('书桌') || s.includes('电脑桌') || s.includes('办公桌') || s.includes('写字台')) return 'desk';
   if (s.includes('双人床') || s.includes('单人床') || s.includes('床铺') || s.includes('大床')) return 'bed';
@@ -392,6 +416,7 @@ export function buildRecognitionPrompt(knownObjects) {
   return `找出这张室内照片里的家具和物品，最多 ${MAX_OBJECTS} 个，先大件后小件。
 
 规则：
+- 逐一检查画面的左侧、中间、右侧和角落，大件家具和家电不要漏。
 - 每件实物单独输出一条。两把椅子就输出两条，各自画框。
 - 只输出看得清、能确定的物体，不确定就不要输出。镜子里的倒影、屏幕里的画面不算。
 - 被照片边缘截断的大件家具也要输出，框只画看得见的部分。
@@ -399,8 +424,8 @@ export function buildRecognitionPrompt(knownObjects) {
 
 字段：
 - box_2d：[ymin, xmin, ymax, xmax]，0 到 1000 的整数，紧贴物体边缘。
-- name：具体的中文名，2 到 8 个字，如 双人床、床头柜、人体工学椅、显示器、落地灯。
-- category：只能是 bed、desk、table、chair、sofa、wardrobe、shelf、tv、monitor、laptop、lamp、plant、small_item。床头柜、茶几、餐桌用 table；书桌、电脑桌用 desk；衣柜、储物柜用 wardrobe；书架、置物架用 shelf；挂墙或放电视柜上的大屏用 tv，桌上的屏幕用 monitor；放不进前面各类的用 small_item。
+- name：具体的中文名，2 到 8 个字，如 双人床、床头柜、电视柜、冰箱、人体工学椅、显示器、落地灯。
+- category：只能是 bed、desk、table、chair、sofa、wardrobe、shelf、cabinet、fridge、washer、ac、tv、monitor、laptop、lamp、plant、small_item。床头柜、茶几、餐桌用 table；书桌、电脑桌用 desk；比人高的衣柜、储物柜用 wardrobe；齐腰高的电视柜、鞋柜、斗柜、餐边柜、文件柜用 cabinet；书架、置物架用 shelf；冰箱用 fridge；洗衣机、烘干机、洗碗机用 washer；空调用 ac，挂机、柜机都算；挂墙或放电视柜上的大屏用 tv，桌上的屏幕用 monitor；放不进前面各类的用 small_item。
 - confidence：把握程度，0 到 1。
 - distanceM：离相机多少米。
 - placement：against_wall、corner、center、on_surface（放在桌面或柜面上）。
@@ -604,4 +629,61 @@ export async function runOpenAiCompatibleVlm({ apiKey, baseUrl, model, prompt, i
     }
   );
   return { rawText: data?.choices?.[0]?.message?.content || '', model: targetModel };
+}
+
+const TARGET_CATEGORIES = new Set(['building', 'vehicle', 'tree', 'object']);
+
+/** Asks for the one thing the user is walking around outdoors. */
+export function buildTargetPrompt(knownObjects) {
+  const [target] = Array.isArray(knownObjects) ? knownObjects : [];
+  const task = target
+    ? `用户正在绕着「${target}」拍摄。找出这张照片里的「${target}」；如果照片里没有它，objects 输出空数组。`
+    : '用户正在对准一个目标拍摄，目标可能是车、雕塑、长椅、设备、棚子、房子或楼房。找出这张照片里被对准的那一个目标，通常在画面中央。';
+
+  return `${task}
+
+只输出这一个目标，不要输出背景里的其他东西，也不要只框它的一部分。
+
+字段：
+- box_2d：[ymin, xmin, ymax, xmax]，0 到 1000 的整数，框住目标的全部可见部分，下边缘贴着它接触地面的位置。
+- name：具体的中文名，2 到 8 个字，如 白色轿车、石狮子、木长椅、三层居民楼。
+- category：只能是 building、vehicle、tree、object。房屋、楼房、亭子、棚子用 building；汽车、摩托车、自行车用 vehicle；树用 tree；其他用 object。
+- confidence：把握程度，0 到 1。
+- estWidthM：这个目标最长的水平边实际有多长（米），按同类物体的常见尺寸判断。
+- estHeightM：这个目标实际有多高（米）；楼房按层数乘以 3 米估计。
+
+summary 用一句话描述目标。只输出 JSON：
+{"summary":"停在路边的白色轿车","objects":[{"box_2d":[420,180,760,850],"name":"白色轿车","category":"vehicle","confidence":0.95,"estWidthM":4.6,"estHeightM":1.5}]}`;
+}
+
+export function normalizeTargetReply(parsed, provider, model) {
+  const src = parsed && typeof parsed === 'object' ? parsed : {};
+  const objects = [];
+  for (const item of Array.isArray(src.objects) ? src.objects : []) {
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name || '').trim().slice(0, 24);
+    const box = parseBox(item);
+    const rawConfidence = item.confidence == null ? NaN : Number(item.confidence);
+    const confidence = Number.isFinite(rawConfidence) ? clampUnit(rawConfidence, 0.75) : 0.75;
+    if (!name || !box || confidence < MIN_CONFIDENCE) continue;
+    const category = String(item.category || '').trim().toLowerCase();
+    objects.push({
+      name,
+      category: TARGET_CATEGORIES.has(category) ? category : 'object',
+      confidence,
+      box: Object.fromEntries(Object.entries(box).map(([k, v]) => [k, Number(v.toFixed(4))])),
+      estWidthM: clampOptionalMeters(item.estWidthM, 0.1, 150),
+      estHeightM: clampOptionalMeters(item.estHeightM, 0.1, 150),
+    });
+    break;
+  }
+  const summary = typeof src.summary === 'string' ? src.summary.trim().slice(0, 120) : '';
+  return { provider, model, roomType: '', summary, objects };
+}
+
+/** What to ask the vision model for and how to read its answer. */
+export function recognitionTask(scene) {
+  return scene === 'object'
+    ? { buildPrompt: buildTargetPrompt, normalize: normalizeTargetReply }
+    : { buildPrompt: buildRecognitionPrompt, normalize: normalizeRecognitionReply };
 }

@@ -44,3 +44,61 @@ export function verticalFovDeg(aspect: number): number {
   if (aspect <= 1) return LONG_SIDE_FOV_DEG;
   return (2 * Math.atan(Math.tan((LONG_SIDE_FOV_DEG * Math.PI) / 360) / aspect) * 180) / Math.PI;
 }
+
+const VIEW_SCALE_KEY = 'roommap3d_view_scale_v1';
+
+/** Remembers the camera's angle of view: outdoors, walking around something, it cannot be measured. */
+export function rememberViewScale(measured: { scale: number; spread: number }): void {
+  try {
+    localStorage.setItem(VIEW_SCALE_KEY, JSON.stringify(measured));
+  } catch {
+    // Storage may be full or blocked
+  }
+}
+
+export function recallViewScale(): { scale: number; spread: number } | undefined {
+  try {
+    const { scale, spread } = JSON.parse(localStorage.getItem(VIEW_SCALE_KEY) ?? '{}');
+    return scale > 0.5 && scale < 2 && spread > 0 ? { scale, spread } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** How far in front of the turning body a phone is typically held, relative to the scene's distance. */
+const ARM_PARALLAX = 0.1;
+const MIN_TURN_RAD = (4 * Math.PI) / 180;
+const MAX_TURN_RAD = (16 * Math.PI) / 180;
+const MIN_SAMPLES = 8;
+const MAX_SAMPLES = 60;
+
+/**
+ * Measures the camera's real angle of view, which differs per phone and video mode: turning by an
+ * angle the gyroscope knows moves the picture by a number of pixels that depends on nothing else.
+ */
+export class ViewAngleCalibrator {
+  private samples: number[] = [];
+
+  /** True if comparing two pictures taken this far apart is useful. */
+  public wants(turnRad: number): boolean {
+    const turn = Math.abs(turnRad);
+    return this.samples.length < MAX_SAMPLES && turn >= MIN_TURN_RAD && turn <= MAX_TURN_RAD;
+  }
+
+  /** `apparentRad` is the same turn as `yawDeltaFromFlow` sees it with the assumed angle of view. */
+  public add(turnRad: number, apparentRad: number): void {
+    const ratio = turnRad / apparentRad;
+    // Anything else is a mismatch, for example on a bare wall
+    if (ratio > 0.55 && ratio < 1.8) this.samples.push(ratio);
+  }
+
+  /** The factor on the tangent of the assumed half angle, once there is enough agreement. */
+  public result(): { scale: number; spread: number } | undefined {
+    if (this.samples.length < MIN_SAMPLES) return undefined;
+    const sorted = [...this.samples].sort((a, b) => a - b);
+    const at = (q: number) => sorted[Math.floor(q * (sorted.length - 1))];
+    if (at(0.75) / at(0.25) > 1.35) return undefined;
+    // The phone moves sideways as the body turns, which exaggerates the motion of near things
+    return { scale: at(0.5) * (1 + ARM_PARALLAX), spread: 0.08 };
+  }
+}

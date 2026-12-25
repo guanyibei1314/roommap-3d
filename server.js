@@ -11,9 +11,8 @@ import {
   sanitizeKnownNames,
 } from './shared/vlmGuards.js';
 import {
-  buildRecognitionPrompt,
   extractJsonObject,
-  normalizeRecognitionReply,
+  recognitionTask,
   parseImageInput,
   runGeminiVlm,
   runOpenAiCompatibleVlm,
@@ -62,13 +61,14 @@ app.get('/api/health', (_req, res) => {
  */
 app.post('/api/vlm-identify', async (req, res) => {
   try {
-    const { provider, apiKey, baseUrl, model, frameBase64, knownObjects } = req.body ?? {};
+    const { provider, apiKey, baseUrl, model, frameBase64, knownObjects, scene } = req.body ?? {};
     if (!frameBase64 || typeof frameBase64 !== 'string') {
       return res.status(400).json({ error: '缺少画面图像数据 (frameBase64)' });
     }
     const image = parseImageInput(frameBase64);
     assertImageAllowed(image);
-    const prompt = buildRecognitionPrompt(sanitizeKnownNames(knownObjects));
+    const task = recognitionTask(scene);
+    const prompt = task.buildPrompt(sanitizeKnownNames(knownObjects));
 
     const ownKey = typeof apiKey === 'string' ? apiKey.trim() : '';
     let effectiveProvider;
@@ -104,7 +104,7 @@ app.post('/api/vlm-identify', async (req, res) => {
     const run = effectiveProvider === 'gemini' ? runGeminiVlm : runOpenAiCompatibleVlm;
     const { rawText, model: usedModel } = await run({ ...request, prompt, image });
     const parsed = requireParsedReply(extractJsonObject(rawText));
-    return res.json(normalizeRecognitionReply(parsed, effectiveProvider, usedModel));
+    return res.json(task.normalize(parsed, effectiveProvider, usedModel));
   } catch (err) {
     console.error('VLM identify error:', err);
     const status = Number.isInteger(err?.status) ? err.status : 500;

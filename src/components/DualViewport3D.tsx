@@ -52,6 +52,11 @@ interface DynamicWallEntry {
   edgeMat: THREE.LineBasicMaterial;
 }
 
+/** Grows by one with every 25 % in size. */
+function sizeStep({ width, depth, height }: RoomScanResult['structure']): number {
+  return Math.round(Math.log(Math.max(width, depth, height)) / Math.log(1.25));
+}
+
 export const DualViewport3D: React.FC<DualViewport3DProps> = ({
   scan,
   layoutMode,
@@ -144,7 +149,9 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       const w = Math.max(2.6, scan.structure.width);
       const d = Math.max(2.4, scan.structure.depth);
       const h = Math.max(2.2, scan.structure.height);
-      const span = Math.max(w, d);
+      const isObject = scan.structure.kind === 'object';
+      const span = isObject ? Math.max(1.6, scan.structure.width, scan.structure.depth, scan.structure.height * 1.2) * 1.2 : Math.max(w, d);
+      const lookAt = isObject ? scan.structure.height * 0.42 : 0.72;
       const boost = computeAspectBoost();
 
       const pos = new THREE.Vector3();
@@ -159,7 +166,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       } else {
         const dist = (isLive ? span * 1.02 : span * 1.08) * boost;
         pos.set(cx + dist * 0.92, dist * 0.84 + 0.35, cz + dist * 1.02);
-        target.set(cx, 0.72, cz);
+        target.set(cx, lookAt, cz);
       }
 
       syncingRef.current = true;
@@ -527,14 +534,20 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     const wm = wmEngineRef.current;
     if (!pc || !wm) return;
 
-    const scanChanged = prevScanIdRef.current !== scan.id;
+    // A target outdoors can be of any size, so the camera moves once its real size is known
+    const { kind, sizeSource } = scan.structure;
+    const scanKey = kind === 'object' ? `${scan.id}-${sizeSource === 'depth' ? sizeStep(scan.structure) : 0}` : scan.id;
+    const scanChanged = prevScanIdRef.current !== scanKey;
     const hadPreviousScan = prevScanIdRef.current !== null;
-    prevScanIdRef.current = scan.id;
+    prevScanIdRef.current = scanKey;
 
     const { width, depth, height, walls } = scan.structure;
     const [cx, cz] = scan.structure.center || [0, 0];
     const span = Math.max(2.8, Math.max(width, depth));
 
+    const far = Math.max(1, Math.max(span, height) / 7);
+    (pc.scene.fog as THREE.FogExp2).density = 0.036 / far;
+    Object.assign(wm.scene.fog as THREE.Fog, { near: 13 * far, far: 32 * far });
     wm.roomCenter = [cx, cz];
     wm.roomHalf = [width / 2, depth / 2];
     wm.roomSpan = span;
@@ -692,7 +705,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
 
     // Only reset OrbitControls camera & measurements when switching to a different scan ID
     if (scanChanged) {
-      if (hadPreviousScan) {
+      if (hadPreviousScan || kind === 'object') {
         applyCameraPreset('iso');
       } else {
         const boost = computeAspectBoost();
@@ -797,7 +810,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
         pcGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
         pcGeo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
         const pcMat = new THREE.PointsMaterial({
-          size: isLive ? 0.055 : 0.054,
+          size: 0.055 * Math.max(1, Math.max(scan.structure.width, scan.structure.height) / 7),
           map: pc.pointDiscTex,
           alphaTest: 0.32,
           transparent: true,
@@ -1135,6 +1148,7 @@ uniform float uCutHeight;`
   };
 
   const sizeStatus = describeRoomSize(scan.structure, scan.isDemo);
+  const isObjectScan = scan.structure.kind === 'object';
 
   return (
     <div className={`dual-viewport layout-${layoutMode} ${isLive ? 'is-live' : ''}`}>
@@ -1159,8 +1173,12 @@ uniform float uCutHeight;`
         <div className="pane-badge light">
           <span className="dot dot-blue" />
           {isLive
-            ? `实时白模 · ${scan.structure.sizeSource === 'depth' ? `${scan.structure.width}m × ${scan.structure.depth}m` : '转满一圈后测算尺寸'} · ${scan.objects.length} 物体`
-            : `拟合 3D 参数化白模 · ${scan.structure.width}m × ${scan.structure.depth}m${sizeStatus?.unmeasured ? '（未测量）' : ''} · ${scan.objects.length} 物体`}
+            ? isObjectScan
+              ? scan.structure.sizeSource === 'depth'
+                ? `${scan.structure.width} × ${scan.structure.depth} × 高 ${scan.structure.height} m`
+                : '认出目标后测算尺寸'
+              : `实时白模 · ${scan.structure.sizeSource === 'depth' ? `${scan.structure.width}m × ${scan.structure.depth}m` : '转满一圈后测算尺寸'} · ${scan.objects.length} 物体`
+            : `拟合 3D 参数化白模 · ${scan.structure.width}m × ${scan.structure.depth}m${isObjectScan ? ` × 高${scan.structure.height}m` : ''}${sizeStatus?.unmeasured ? '（未测量）' : ''} · ${scan.objects.length} 物体`}
         </div>
         {measureMode && (
           <div className="measure-banner">

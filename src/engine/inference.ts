@@ -11,7 +11,8 @@ import {
   type ModelKind,
   type RawDetection,
 } from './inferenceProtocol';
-import type { DisparityFrame, RoomSolution } from './roomSolver';
+import type { DepthFrame, RoomSolution, ViewScaleHint } from './roomSolver';
+import type { TargetSolution, TargetView } from './targetSolver';
 
 export interface ModelStatus {
   state: 'idle' | 'loading' | 'ready' | 'failed';
@@ -159,14 +160,24 @@ export function runDetector(source: HTMLCanvasElement, threshold: number): Promi
   return call('detect', { image, threshold }, [image.data.buffer as ArrayBuffer]);
 }
 
-export function solveRoomInBackground(frames: DisparityFrame[]): Promise<RoomSolution | null> {
-  const plain = frames.map(({ pose, aspect, disparity, width, height, furniture }) => ({
+export function solveRoomInBackground(
+  frames: DepthFrame[],
+  camera?: ViewScaleHint
+): Promise<RoomSolution | null> {
+  const plain = frames.map(({ pose, aspect, inverseDepth, width, height, furniture }) => ({
     pose,
     aspect,
-    disparity,
+    inverseDepth,
     width,
     height,
     furniture,
   }));
-  return call('solve', { frames: plain });
+  return call('solve', { frames: plain, camera });
+}
+
+export function solveTargetInBackground(
+  views: TargetView[],
+  camera: ViewScaleHint
+): Promise<TargetSolution | null> {
+  return call('solveTarget', { views, camera });
 }

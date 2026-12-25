@@ -11,7 +11,7 @@ import { VoxelPointCloud } from './voxelCloud';
 import {
   ASSUMED_ROOM,
   solveRoomBox,
-  type DisparityFrame,
+  type DepthFrame,
   type RoomSolution,
 } from './roomSolver';
 import type { ResizableScan } from './roomSize';
@@ -85,17 +85,47 @@ export const DEFAULT_DIMS: Record<ObjectCategory, [number, number, number]> = {
   sofa: [1.8, 0.82, 0.85],
   wardrobe: [1.32, 2.02, 0.56],
   shelf: [0.95, 1.65, 0.38],
+  cabinet: [1.2, 0.75, 0.42],
+  fridge: [0.7, 1.75, 0.68],
+  washer: [0.6, 0.86, 0.58],
+  ac: [0.88, 0.3, 0.22],
   tv: [0.95, 0.58, 0.14],
   monitor: [0.6, 0.42, 0.15],
   laptop: [0.34, 0.22, 0.24],
   lamp: [0.22, 0.42, 0.22],
   plant: [0.42, 0.85, 0.42],
   small_item: [0.26, 0.24, 0.24],
+  building: [10, 6, 8],
+  vehicle: [4.5, 1.5, 1.8],
+  object: [1, 1, 1],
 };
 
-/** Widest plausible object relative to its default width; tables range from bedside to dining. */
+/** Largest plausible width and height relative to the default, where things of one kind vary a lot. */
+const SIZE_VARIETY: Partial<Record<ObjectCategory, { width: number; height: number }>> = {
+  table: { width: 2.4, height: 1.3 },
+  cabinet: { width: 2, height: 1.9 },
+  plant: { width: 2, height: 2 },
+  // Anything from a mug to a suitcase or a fan
+  small_item: { width: 2.4, height: 4 },
+};
+
 export function maxWidth(category: ObjectCategory): number {
-  return DEFAULT_DIMS[category][0] * (category === 'table' ? 2.4 : 1.4);
+  return DEFAULT_DIMS[category][0] * (SIZE_VARIETY[category]?.width ?? 1.4);
+}
+
+export function maxHeight(category: ObjectCategory): number {
+  return DEFAULT_DIMS[category][1] * (SIZE_VARIETY[category]?.height ?? 1.3);
+}
+
+/** How much the measured size counts against the typical one. */
+export function trustInMeasuredSize(category: ObjectCategory): { width: number; height: number } {
+  return SIZE_VARIETY[category] && category !== 'table'
+    ? { width: 0.75, height: 0.75 }
+    : { width: 0.6, height: 0.35 };
+}
+
+export function isStandingAirConditioner(name: string): boolean {
+  return /立式|柜机|柜式/.test(name);
 }
 
 const WALL_BACKED_CATS = new Set<ObjectCategory>([
@@ -103,6 +133,10 @@ const WALL_BACKED_CATS = new Set<ObjectCategory>([
   'desk',
   'wardrobe',
   'shelf',
+  'cabinet',
+  'fridge',
+  'washer',
+  'ac',
   'sofa',
   'tv',
 ]);
@@ -117,7 +151,7 @@ export function isIgnoredArchitecturalFeature(name: string, rawLabel?: string): 
   const r = (rawLabel || '').trim();
   if (!n && !r) return true;
   // Never block cabinets/wardrobes like "双门衣柜"
-  const isCabinet = /衣柜|书柜|床头柜|橱柜|立柜|鞋柜|柜/.test(n);
+  const isCabinet = /柜/.test(n);
   if (!isCabinet && (ARCH_IGNORE_RE.test(n) || ARCH_DOOR_OR_SHORT_RE.test(n))) return true;
   if (!isCabinet && r && (ARCH_IGNORE_RE.test(r) || ARCH_DOOR_OR_SHORT_RE.test(r))) return true;
   return false;
@@ -176,10 +210,18 @@ export function normalizeObjectCategoryAndSize(obj: FittedObject3D): FittedObjec
     return obj;
   }
 
+  if (obj.category === 'ac') {
+    const standing = isStandingAirConditioner(name);
+    obj.supportSurface = standing ? 'floor' : 'wall';
+    obj.placement = standing ? obj.placement : 'against_wall';
+    obj.size = standing ? [0.42, 1.78, 0.4] : [Number(clamp(obj.size[0], 0.75, 1.15).toFixed(2)), 0.3, 0.22];
+    return obj;
+  }
+
   const def = DEFAULT_DIMS[obj.category];
   obj.size = [
     Number(clamp(obj.size[0], def[0] * 0.65, maxWidth(obj.category)).toFixed(2)),
-    Number(clamp(obj.size[1], def[1] * 0.65, def[1] * 1.3).toFixed(2)),
+    Number(clamp(obj.size[1], def[1] * 0.5, maxHeight(obj.category)).toFixed(2)),
     Number(clamp(obj.size[2], def[2] * 0.65, def[2] * 1.35).toFixed(2)),
   ];
   return obj;
@@ -252,7 +294,7 @@ export interface MeasuredRoom {
 
 /** Measures the room from raw depth-network output, or returns `null` if that is not possible. */
 export function measureRoom(
-  frames: DisparityFrame[],
+  frames: DepthFrame[],
   scanMotion: ScanSettings['scanMotion']
 ): MeasuredRoom | null {
   // Walking scans have no real position tracking, so their poses cannot be trusted for this
@@ -338,6 +380,8 @@ export function resizeScan<T extends ResizableScan>(
     size.depth ?? old.depth,
     size.height ?? old.height
   );
+  const isObject = old.kind === 'object';
+  if (isObject) Object.assign(structure, { kind: 'object', walls: [], depthObserved: true });
   structure.sizeSource = sizeSource;
   structure.heightMeasured = size.height !== undefined || old.heightMeasured;
   const sx = structure.width / old.width;
@@ -353,7 +397,10 @@ export function resizeScan<T extends ResizableScan>(
   const moved = scan.objects.map((o) => ({
     ...o,
     position: [o.position[0] * sx, o.position[1], o.position[2] * sz] as [number, number, number],
-    size: [...o.size] as [number, number, number],
+    // The size of a room says nothing about its furniture, but here it is the thing itself
+    size: (isObject
+      ? [o.size[0] * sx, o.size[1] * sy, o.size[2] * sz].map((v) => Number(v.toFixed(2)))
+      : [...o.size]) as [number, number, number],
     distanceM:
       typeof o.distanceM === 'number'
         ? Number((o.distanceM * Math.sqrt(sx * sz)).toFixed(2))
@@ -367,7 +414,7 @@ export function resizeScan<T extends ResizableScan>(
       ...p,
       position: [p.position[0] * sx, p.position[1], p.position[2] * sz] as [number, number, number],
     })),
-    objects: refineRoomLayout(moved, structure),
+    objects: isObject ? moved : refineRoomLayout(moved, structure),
   };
 }
 
@@ -432,7 +479,9 @@ function spreadAlong(centres: number[], widths: number[], total: number): number
 }
 
 export function snapTabletopObjects(objects: FittedObject3D[]): void {
-  const surfaces = objects.filter((o) => o.category === 'desk' || o.category === 'table');
+  const surfaces = objects.filter(
+    (o) => o.category === 'desk' || o.category === 'table' || (o.category === 'cabinet' && o.size[1] < 1.3)
+  );
   if (surfaces.length === 0) return;
 
   const grouped = new Map<FittedObject3D, FittedObject3D[]>();
@@ -444,7 +493,7 @@ export function snapTabletopObjects(objects: FittedObject3D[]): void {
       obj.supportSurface === 'tabletop' ||
       obj.placement === 'on_surface' ||
       isTabletopCategory(obj.category);
-    if (!isTop) continue;
+    if (!isTop || obj.supportSurface === 'wall') continue;
 
     let nearest: FittedObject3D | null = null;
     let minDist = Infinity;
@@ -586,13 +635,17 @@ export function refineRoomLayout(
       }
     }
 
-    obj.position[1] = 0;
+    if (obj.supportSurface === 'wall') {
+      obj.position[1] = Number(clamp(obj.position[1], 1.7, structure.height - obj.size[1] - 0.05).toFixed(2));
+    } else {
+      obj.position[1] = 0;
+    }
     clampObjectToRoom(obj, structure);
   }
 
   // Pass 2: 10-pass 2D AABB collision separation across ALL floor objects (zero overlaps!)
   // A TV hangs on the wall or stands on a low cabinet, so it shares its place with what is below
-  const floorObjs = objects.filter((o) => o.supportSurface !== 'tabletop' && o.category !== 'tv');
+  const floorObjs = objects.filter((o) => o.supportSurface === 'floor' && o.category !== 'tv');
   const gap = 0.08;
 
   for (let iter = 0; iter < 10; iter++) {

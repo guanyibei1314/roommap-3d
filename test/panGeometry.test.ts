@@ -1,3 +1,4 @@
+import { ViewAngleCalibrator } from '../src/engine/panGeometry';
 import { describe, expect, test } from 'bun:test';
 import { pickEvenIndices, votePanDirection, yawDeltaFromFlow } from '../src/engine/panGeometry';
 import { cameraAnglesFromOrientation, OrientationHistory } from '../src/engine/deviceOrientation';
@@ -76,4 +77,15 @@ test('picture shift is found even when the scene moves by a quarter of the image
   }
   const blank = new Float32Array(w * h).fill(200);
   expect(estimateHorizontalShift(blank, blank, w, h)).toBe(0);
+});
+
+test('the angle of view comes out of turns the gyroscope measured', () => {
+  const calibrator = new ViewAngleCalibrator();
+  expect(calibrator.wants(0.02)).toBe(false);
+  expect(calibrator.wants(0.15)).toBe(true);
+  for (let i = 0; i < 6; i++) calibrator.add(0.15, 0.18);
+  expect(calibrator.result()).toBeUndefined();
+  for (let i = 0; i < 6; i++) calibrator.add(-0.15, -0.18);
+  calibrator.add(0.15, 0.01);
+  expect(calibrator.result()!.scale).toBeCloseTo((0.15 / 0.18) * 1.1, 2);
 });

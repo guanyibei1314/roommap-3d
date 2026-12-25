@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { applyVlmRoomHint, createDefaultRoomStructure, measureRoom, resizeScan } from '../src/engine/roomFitter';
 import {
   metricDepthFromRoom,
-  type DisparityFrame,
+  type DepthFrame,
   type RoomBox,
 } from '../src/engine/roomSolver';
 import { describeRoomSize, parseRoomDimension } from '../src/engine/roomSize';
@@ -10,8 +10,8 @@ import { describeRoomSize, parseRoomDimension } from '../src/engine/roomSize';
 const W = 72;
 const H = 96;
 
-/** Disparity a depth network would ideally return: true inverse depth with unknown scale and shift. */
-function renderFrames(box: RoomBox, count = 12, sweep = Math.PI * 2): DisparityFrame[] {
+/** What the depth network returns for an empty room: everything too far by a factor that varies a little. */
+function renderFrames(box: RoomBox, count = 12, sweep = Math.PI * 2): DepthFrame[] {
   return Array.from({ length: count }, (_, i) => {
     const yaw = (i * sweep) / count;
     const pitch = -0.09;
@@ -20,7 +20,7 @@ function renderFrames(box: RoomBox, count = 12, sweep = Math.PI * 2): DisparityF
     const tanX = (tanY * W) / H;
     const cosR = Math.cos(box.rotation);
     const sinR = Math.sin(box.rotation);
-    const disparity = new Float32Array(W * H);
+    const inverseDepth = new Float32Array(W * H);
     for (let y = 0; y < H; y++) {
       for (let x = 0; x < W; x++) {
         const rx = ((x + 0.5) / W - 0.5) * 2 * tanX;
@@ -38,13 +38,13 @@ function renderFrames(box: RoomBox, count = 12, sweep = Math.PI * 2): DisparityF
         );
         // A block of furniture in the lower corner of every other frame
         const blocked = i % 2 === 0 && x < W * 0.4 && y > H * 0.6;
-        disparity[y * W + x] = (3 + i) * (blocked ? Math.max(inv, 0.9) : inv) + i * 0.7;
+        inverseDepth[y * W + x] = (blocked ? Math.max(inv, 0.9) : inv) / (1.4 + 0.06 * (i % 4));
       }
     }
     return {
       pose: { frameIndex: i, timestamp: i, position, yaw, pitch, fovDeg: 66 },
       aspect: W / H,
-      disparity,
+      inverseDepth,
       width: W,
       height: H,
     };
@@ -75,11 +75,11 @@ describe('room measurement', () => {
     expect(measureRoom([], 'pan360')).toBeNull();
     expect(measureRoom(renderFrames(box, 12, Math.PI), 'pan360')).toBeNull();
     expect(measureRoom(frames, 'walk')).toBeNull();
-    const blank = frames.map((f) => ({ ...f, disparity: new Float32Array(W * H).fill(1) }));
+    const blank = frames.map((f) => ({ ...f, inverseDepth: new Float32Array(W * H).fill(1) }));
     expect(measureRoom(blank, 'pan360')).toBeNull();
   });
 
-  test('turns disparity back into metric depth', () => {
+  test('turns network output into metric depth', () => {
     const box = rooms[2][1];
     const { solution } = measureRoom(renderFrames(box), 'pan360')!;
     const [front] = renderFrames(box);
@@ -138,8 +138,8 @@ test('no depth lands behind the walls of the solved room', () => {
   const { solution } = measureRoom(frames, 'pan360')!;
   const [front] = frames;
   // Far-away noise, e.g. from a mirror or a window
-  const noisy = { ...front, disparity: front.disparity.slice() };
-  for (let i = 0; i < noisy.disparity.length; i += 7) noisy.disparity[i] = 0;
+  const noisy = { ...front, inverseDepth: front.inverseDepth.slice() };
+  for (let i = 0; i < noisy.inverseDepth.length; i += 7) noisy.inverseDepth[i] = 0.05;
   const { depth } = metricDepthFromRoom(noisy, solution)!;
   expect(depth[(H / 2) * W + W / 2]).toBeLessThan(2.25);
   expect(Math.max(...depth)).toBeLessThan(3.2);

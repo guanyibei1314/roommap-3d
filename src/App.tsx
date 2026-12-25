@@ -36,6 +36,7 @@ const SETTINGS_KEY = 'roommap3d_settings_v2';
 const DEFAULT_SETTINGS: ScanSettings = {
   mode: 'ai_hybrid',
   scanMotion: 'pan360',
+  liveTarget: 'room',
   keyframeCount: 12,
   mirror: 'auto',
   vlm: {
@@ -355,7 +356,9 @@ export function App() {
           <div className="inspector-section summary-card">
             <div className="meta-line">
               <span>{activeScan.structure.width}m × {activeScan.structure.depth}m × {activeScan.structure.height}m</span>
-              <span>{(activeScan.structure.width * activeScan.structure.depth).toFixed(1)} m²</span>
+              {activeScan.structure.kind !== 'object' && (
+                <span>{(activeScan.structure.width * activeScan.structure.depth).toFixed(1)} m²</span>
+              )}
             </div>
             <RoomSizeEditor
               key={activeScan.id}
@@ -504,6 +507,7 @@ export function App() {
         open={liveScanOpen}
         onClose={() => setLiveScanOpen(false)}
         settings={settings}
+        onUpdateSettings={updateSettings}
         onComplete={handleScanComplete}
         onSwitchToUpload={() => {
           setLiveScanOpen(false);

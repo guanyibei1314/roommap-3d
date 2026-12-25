@@ -2,9 +2,11 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import worker from '../worker/index.js';
-import { resolveModelFile } from '../shared/modelFiles.js';
+import { DEPTH_MODEL_ID, DEPTH_MODEL_REVISION, resolveModelFile } from '../shared/modelFiles.js';
 import { isAllowedOrigin, resolveCustomBaseUrl } from '../shared/vlmGuards.js';
-import { extractJsonObject, normalizeRecognitionReply } from '../shared/vlmRecognition.js';
+import { extractJsonObject, normalizeRecognitionReply, recognitionTask } from '../shared/vlmRecognition.js';
+
+const MODEL_FOLDER = `/hf/${DEPTH_MODEL_ID}/resolve/${DEPTH_MODEL_REVISION}/`;
 
 const GOOD_REPLY =
   '{"roomType":"卧室","objects":[{"name":"书桌","category":"desk","confidence":0.9,"box_2d":[500,100,800,600]}]}';
@@ -189,13 +191,37 @@ describe('recognition replies', () => {
   });
 });
 
+test('low cabinets and appliances are told apart from tall wardrobes', () => {
+  const item = (name, category) => ({ name, category, confidence: 0.9, box_2d: [100, 100, 500, 500] });
+  const objects = [
+    item('电视柜', 'wardrobe'), item('鞋柜', 'cabinet'), item('双门冰箱', 'refrigerator'),
+    item('滚筒洗衣机', 'washing machine'), item('壁挂空调', 'small_item'), item('空调遥控器', 'small_item'),
+    item('四门衣柜', 'cabinet'), item('吸尘器', 'vacuum'), item('地毯', 'rug'),
+  ];
+  expect(normalizeRecognitionReply({ objects }).objects.map((o) => o.category)).toEqual([
+    'cabinet', 'cabinet', 'fridge', 'washer', 'ac', 'small_item', 'wardrobe', 'small_item',
+  ]);
+});
+
+test('an outdoor target keeps its box, kind and usual size', () => {
+  const read = (object) => recognitionTask('object').normalize({ objects: [object, object] }).objects;
+  const box_2d = [100, 200, 800, 900];
+  expect(read({ name: '玻璃门', category: 'gate', box_2d, estWidthM: 2, estHeightM: '2.4米' })).toEqual([
+    { name: '玻璃门', category: 'object', confidence: 0.75, box: { x: 0.2, y: 0.1, w: 0.7, h: 0.7 }, estWidthM: 2, estHeightM: 2.4 },
+  ]);
+  expect(read({ name: '写字楼', category: 'building', box_2d, estHeightM: 60 })[0].estHeightM).toBe(60);
+  expect(recognitionTask('object').buildPrompt(['石狮子'])).toContain('石狮子');
+  expect(recognitionTask(undefined).buildPrompt([])).toContain('室内');
+});
+
 describe('model files', () => {
   test('only the files the app loads are proxied', () => {
-    const model = '/hf/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx';
+    const model = `${MODEL_FOLDER}onnx/model_quantized.onnx`;
     expect(resolveModelFile(model)).toBe(model.replace('/hf/', 'https://huggingface.co/'));
     for (const path of [
       '/hf/someone/else/resolve/main/config.json',
-      '/hf/onnx-community/depth-anything-v2-small/resolve/main/../../../x/config.json',
+      `${MODEL_FOLDER}../../../x/config.json`,
+      `/hf/${DEPTH_MODEL_ID}/resolve/main/config.json`,
       '/hf//evil.example/config.json',
       '/other',
     ]) {
@@ -208,7 +234,7 @@ test('a compressed model file is passed on without the length of its packed form
   const realFetch = globalThis.fetch;
   const load = async (headers) => {
     globalThis.fetch = async () => new Response('{"a":1}', { headers });
-    const path = '/hf/onnx-community/depth-anything-v2-small/resolve/main/config.json';
+    const path = `${MODEL_FOLDER}config.json`;
     return worker.fetch(new Request(`https://app.example${path}`), {});
   };
   try {

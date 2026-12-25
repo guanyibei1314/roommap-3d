@@ -1,12 +1,9 @@
 import React, { useState } from 'react';
 import { Ruler } from 'lucide-react';
 import {
-  MAX_ROOM_HEIGHT_M,
-  MAX_ROOM_SIDE_M,
-  MIN_ROOM_HEIGHT_M,
-  MIN_ROOM_SIDE_M,
   describeRoomSize,
   parseRoomDimension,
+  sizeLimits,
 } from '../engine/roomSize';
 import type { RoomScanResult } from '../types';
 
@@ -22,9 +19,10 @@ export function RoomSizeEditor({ scan, onCalibrate }: RoomSizeEditorProps) {
   const [draft, setDraft] = useState<{ width: string; depth: string; height: string } | null>(null);
   if (!status) return null;
 
-  const width = draft && parseRoomDimension(draft.width, MIN_ROOM_SIDE_M, MAX_ROOM_SIDE_M);
-  const depth = draft && parseRoomDimension(draft.depth, MIN_ROOM_SIDE_M, MAX_ROOM_SIDE_M);
-  const height = draft && parseRoomDimension(draft.height, MIN_ROOM_HEIGHT_M, MAX_ROOM_HEIGHT_M);
+  const { side, height: tall } = sizeLimits(structure);
+  const width = draft && parseRoomDimension(draft.width, ...side);
+  const depth = draft && parseRoomDimension(draft.depth, ...side);
+  const height = draft && parseRoomDimension(draft.height, ...tall);
   const valid = Boolean(width && depth && height);
 
   const submit = (e: React.FormEvent) => {
@@ -84,8 +82,7 @@ export function RoomSizeEditor({ scan, onCalibrate }: RoomSizeEditorProps) {
           </div>
           {!valid && (
             <div className="room-size-hint">
-              宽和深需在 {MIN_ROOM_SIDE_M}–{MAX_ROOM_SIDE_M} m，高需在 {MIN_ROOM_HEIGHT_M}–
-              {MAX_ROOM_HEIGHT_M} m
+              宽和深需在 {side.join('–')} m，高需在 {tall.join('–')} m
             </div>
           )}
         </form>

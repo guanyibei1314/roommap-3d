@@ -16,6 +16,8 @@ export interface Sighting {
   /** The vision model's own guess of the distance. */
   distanceM?: number;
   note?: string;
+  /** The vision model's idea of how large such a thing usually is [m]. */
+  typical?: { width?: number; height?: number };
   thumbnailUrl?: string;
 }
 
@@ -41,6 +43,38 @@ function parseSighting(item: any): Sighting | null {
     placement: hints.placement,
     distanceM: hints.distanceM,
     note: typeof item.note === 'string' && item.note.trim() ? item.note.trim() : undefined,
+  };
+}
+
+const positive = (v: unknown) => (typeof v === 'number' && v > 0 ? v : undefined);
+
+/**
+ * Asks where in the picture the one thing is that the user is scanning. `name` is what it was
+ * called in earlier pictures. The reply holds no sighting if it is not in this picture.
+ */
+export async function recognizeTarget(
+  vlm: VlmConfig,
+  imageDataUrl: string,
+  name: string | undefined
+): Promise<RecognitionReply> {
+  const data = await requestVlm(vlm, {
+    frameBase64: imageDataUrl,
+    knownObjects: name ? [name] : [],
+    scene: 'object',
+  });
+  const items: any[] = Array.isArray(data.objects) ? data.objects : [];
+  return {
+    sightings: items.slice(0, 1).map((item) => ({
+      name: item.name,
+      category: item.category === 'tree' ? 'plant' : isValidObjectCategory(item.category) ? item.category : 'object',
+      rawLabel: 'vlm',
+      confidence: item.confidence,
+      box: item.box,
+      typical: { width: positive(item.estWidthM), height: positive(item.estHeightM) },
+    })),
+    roomType: '',
+    summary: typeof data.summary === 'string' ? data.summary.trim() : '',
+    roomHint: {},
   };
 }
 

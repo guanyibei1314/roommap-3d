@@ -35,23 +35,25 @@
 - **实时边走边建图（Live Mapping）**：直接调用手机后置摄像头与方向传感器（没有陀螺仪时改用画面位移推算朝向），深度推理在后台线程进行，移动镜头即可实时看到真彩点云、拟合墙体与识别出的家具白模同步生长；无摄像头设备也可一键切换内置 **3D 虚拟卧室模拟流** 体验完整链路。
 - **内置免配置云端视觉大模型**：后端基于 **Cloudflare Workers AI**（默认 `@cf/google/gemma-4-26b-a4b-it`，自动回退 `@cf/mistralai/mistral-small-3.1-24b-instruct`），开箱即用无需填写 API Key；同时保留可选的自定义 Gemini / OpenAI 兼容接口配置。
 - **清晰的 3D 体素融合点云**：
-  - 端侧后台自动加载 **Depth Anything V2 Small (q8)** 估计深度。离线/弱网环境回退至平面几何光流 DfM，此模式只能把画面贴到默认尺寸的房间上，**不能测量尺寸**。
+  - 端侧后台自动加载 **Depth Anything V2 Small Metric Indoor (q8)** 估计深度。离线/弱网环境回退至平面几何光流 DfM，此模式只能把画面贴到默认尺寸的房间上，**不能测量尺寸**。
   - 深度梯度边缘掩码自动过滤前景与背景间的飞点拉丝。
   - 4.5cm 空间哈希体素网格（`VoxelPointCloud`）实时去重均值融合，并剔除孤立悬浮噪点。
   - GPU 着色器支持**随视角动态切开前墙**，旋转任意角度都不会遮挡室内视野。
 - **建筑级参数化白模与空间距离感**：
-  - 转满一圈后即开始用全部深度帧联合求解房间长宽高（以约 1.35 m 的手持高度为尺度基准），并标注误差范围；测不准或无法测量时会明确提示，可随时输入实际尺寸校准。竖屏、原地转满一圈效果最好。
+  - 转满一圈后即开始用全部深度帧联合求解房间长宽高（深度网络直接输出米数，再结合约 1.35 m 的手持高度定尺度），并标注误差范围；测不准或无法测量时会明确提示，可随时输入实际尺寸校准。竖屏、原地转满一圈效果最好。
   - 每个方向自动挑最清晰的一张送云端识别；同一件家具在多张画面里的结果按方位合并、投票命名，只出现一次且被其他画面否定的误报会被剔除。识别出的家具还用来区分柜子和墙面，提高尺寸测量的稳定性。
   - 融合云端 VLM 输出的估算距离（`distanceM`）、摆放关系（靠墙 / 墙角 / 桌面 / 中央）与真实尺寸，自动屏蔽窗户/挂画/地毯等非家具误建，并将家具按旋转后真实尺寸贴墙对齐、防碰撞穿模。
   - 三点建筑泥塑布光、墙厚与踢脚线、柔和落地接触阴影、随视角动态切墙、外圈 **宽 / 深 / 高** 3D 尺规、地面虚线距离尺，以及 **透视 / 俯视 / 内景** 一键视角切换。
 - **多模式输入与多格式导出**：除实时建图外，还支持上传扫房视频、现场引导拍照与多图拼建；扫描结果本地持久化存储在 IndexedDB，支持搜索定位、重命名、空间两点测距，以及导出 **`.GLB` / `.PLY` / `.JSON`**。
+
+- **室外物体 / 建筑模式**：在实时建图界面顶部切换。对准一辆车、一个棚子或一栋房子绕着走，云端视觉模型框出目标，再由地面接触线、拍摄角度和深度联合求出宽 × 深 × 高。需要云端识别；只拍到一面时深度是猜的，目标越远越高误差越大，界面会标注误差范围并可手动校准。
 
 ### 技术架构
 
 | 模块 | 实现说明 |
 | --- | --- |
 | **前端界面与 3D 渲染** | React 19 + TypeScript + Vite 7 + Three.js 0.180（双同步 WebGL 视口、GPU 点云切墙着色器、参数化家具建模） |
-| **端侧视觉与深度** | `@huggingface/transformers`（Depth Anything V2 Small q8）+ 平面光流 DfM + 深度边缘掩码 |
+| **端侧视觉与深度** | `@huggingface/transformers`（Depth Anything V2 Small Metric Indoor q8）+ 平面光流 DfM + 深度边缘掩码 |
 | **空间重建与布局拟合** | `VoxelPointCloud`（4.5cm 3D 体素融合）+ 多帧视差联合房间求解 + 家具贴墙对齐 / 碰撞分离 / 桌面吸附 |
 | **云端空间 VLM 后端** | Cloudflare Workers（Static Assets + Workers AI 绑定）及本地 Express 5 服务（`server.js`） |
 
@@ -144,7 +146,7 @@ npx wrangler deploy
 - **Real-Time Live Mapping**: Captures rear camera frames together with the orientation sensor (or the image motion on phones without a gyroscope) and runs depth estimation in a background thread, so you watch the colored point cloud, fitted walls, and recognized furniture grow live while panning or walking. Includes a built-in **3D-rendered virtual bedroom simulator** for desktop or camera-less testing.
 - **Zero-Config Built-in Cloud VLM**: Powered out of the box by **Cloudflare Workers AI** (`@cf/google/gemma-4-26b-a4b-it` with automatic fallback to `@cf/mistralai/mistral-small-3.1-24b-instruct`)—no API keys required. Optional custom Gemini and OpenAI-compatible endpoints remain available under Advanced Settings.
 - **Clean 3D Voxel-Fused Point Cloud**:
-  - Automatically loads **Depth Anything V2 Small (q8)** in the background for depth. Offline or on constrained networks it falls back to planar optical-flow DfM, which only projects the images onto a default-sized room and **cannot measure its size**.
+  - Automatically loads **Depth Anything V2 Small Metric Indoor (q8)** in the background for depth. Offline or on constrained networks it falls back to planar optical-flow DfM, which only projects the images onto a default-sized room and **cannot measure its size**.
   - Relative depth-discontinuity edge masking removes flying-pixel streaks between foreground furniture and background walls.
   - 4.5 cm spatial hash voxel grid (`VoxelPointCloud`) averages repeated observations and prunes isolated outlier noise.
   - Custom GPU vertex shader dynamically **cuts away camera-facing front walls** so the room interior stays unobstructed from any orbit angle.
@@ -155,12 +157,14 @@ npx wrangler deploy
   - 3-point clay studio lighting, wall thickness & baseboards, grounded soft contact shadows, dynamic camera-facing wall cutaway, outer **Width / Depth / Height** 3D rulers, dashed floor distance lines, and one-tap **Iso / Top-Down / Interior** camera presets.
 - **Flexible Capture & Export**: Also supports scanning from recorded room videos, guided gyro photo capture, and multi-photo reconstruction. Persists scans locally in IndexedDB with semantic search, object renaming, 3D point-to-point distance measurement, and **`.GLB` / `.PLY` / `.JSON`** export.
 
+- **Outdoor Object / Building Mode**: Switch at the top of the live view, then walk around one car, shed or house. The cloud vision model finds it in each picture, and its width × depth × height are solved from where it meets the ground, the viewing angles and the depth. It needs cloud recognition. Seen from one side only, the depth is a guess, and errors grow with distance and height.
+
 ### Architecture
 
 | Layer | Implementation |
 | --- | --- |
 | **Frontend & 3D Rendering** | React 19 + TypeScript + Vite 7 + Three.js 0.180 (synced dual WebGL viewports, GPU point-cloud cutaway shader, parametric furniture models) |
-| **On-Device Depth & Vision** | `@huggingface/transformers` (Depth Anything V2 Small q8) + planar optical-flow DfM + depth edge mask |
+| **On-Device Depth & Vision** | `@huggingface/transformers` (Depth Anything V2 Small Metric Indoor q8) + planar optical-flow DfM + depth edge mask |
 | **3D Fusion & Layout Fitting** | `VoxelPointCloud` (4.5 cm 3D voxel fusion) + joint multi-frame room solver + wall snapping, collision separation & tabletop snapping |
 | **Cloud Spatial VLM Backend** | Cloudflare Workers (Static Assets + Workers AI binding) and local Express 5 server (`server.js`) |
 

@@ -1593,6 +1593,37 @@ body,
   left: 2px;
 }
 
+.live-target-switch {
+  position: absolute;
+  top: 40px;
+  left: 50%;
+  z-index: 6;
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  transform: translateX(-50%);
+}
+
+.live-target-switch button {
+  min-height: 40px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.live-target-switch button.active {
+  background: #2563eb;
+  color: #fff;
+}
+
 .live-compass-badge {
   position: absolute;
   top: 8px;

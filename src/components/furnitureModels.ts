@@ -263,7 +263,7 @@ export function buildParametricFurniture(
   const shadowPlane = new THREE.Mesh(shadowGeo, shadowMat);
   shadowPlane.rotation.x = -Math.PI / 2;
   shadowPlane.position.y = 0.005;
-  group.add(shadowPlane);
+  if (obj.supportSurface !== 'wall') group.add(shadowPlane);
 
   if (obj.category === 'bed') {
     // Low wooden frame + inset legs + plush white mattress + folded slate duvet + tall padded headboard + 2 tilted pillows
@@ -387,6 +387,69 @@ export function buildParametricFurniture(
     // Vertical brushed bar handles
     addBox(0.018, 0.34, 0.025, -0.055, h * 0.52, d * 0.5, charcoalMat, 0, false);
     addBox(0.018, 0.34, 0.025, 0.055, h * 0.52, d * 0.5, charcoalMat, 0, false);
+  } else if (obj.category === 'building') {
+    addBox(w, h * 0.97, d, 0, h * 0.485, 0, ivoryMat);
+    addBox(w * 1.03, h * 0.03, d * 1.03, 0, h * 0.985, 0, slateMat);
+    const floors = Math.max(1, Math.min(20, Math.round(h / 3)));
+    const columns = Math.max(1, Math.min(12, Math.round(w / 3)));
+    const pane = [(w / columns) * 0.5, (h / floors) * 0.42];
+    for (let f = 0; f < floors; f++) {
+      for (let c = 0; c < columns; c++) {
+        const px = ((c + 0.5) / columns - 0.5) * w;
+        addBox(pane[0], pane[1], 0.04, px, ((f + 0.52) / floors) * h * 0.97, d / 2, charcoalMat, 0, false);
+      }
+    }
+  } else if (obj.category === 'vehicle') {
+    // The longer side runs from bumper to bumper
+    const alongX = w >= d;
+    const [long, wide] = alongX ? [w, d] : [d, w];
+    const part = (l: number, tall: number, across: number, x: number, y: number, m: THREE.Material) =>
+      alongX ? addBox(l, tall, across, x, y, 0, m) : addBox(across, tall, l, 0, y, x, m);
+    part(long, h * 0.42, wide, 0, h * 0.41, ivoryMat);
+    part(long * 0.52, h * 0.38, wide * 0.88, -long * 0.04, h * 0.81, slateMat);
+    for (const x of [-0.31, 0.31]) {
+      for (const side of [-0.42, 0.42]) {
+        const wheel = new THREE.Mesh(new THREE.CylinderGeometry(h * 0.21, h * 0.21, wide * 0.14, 20), charcoalMat);
+        wheel.userData = { objectId: obj.id };
+        if (alongX) {
+          wheel.rotation.x = Math.PI / 2;
+          wheel.position.set(x * long, h * 0.21, side * wide);
+        } else {
+          wheel.rotation.z = Math.PI / 2;
+          wheel.position.set(side * wide, h * 0.21, x * long);
+        }
+        group.add(wheel);
+      }
+    }
+  } else if (obj.category === 'cabinet') {
+    // Low sideboard: plinth, body, oak top and a row of fronts
+    addBox(w * 0.96, 0.07, d * 0.88, 0, 0.035, -0.01, charcoalMat, 0, false);
+    addBox(w, h - 0.11, d * 0.95, 0, 0.07 + (h - 0.11) / 2, -0.01, ivoryMat);
+    addBox(w * 1.02, 0.04, d * 1.02, 0, h - 0.02, 0, oakMat);
+    const fronts = Math.max(2, Math.min(5, Math.round(w / 0.45)));
+    for (let i = 0; i < fronts; i++) {
+      const fx = ((i + 0.5) / fronts - 0.5) * w * 0.97;
+      addBox((w / fronts) * 0.92, h * 0.72, 0.02, fx, h * 0.5, d * 0.475, slateMat);
+    }
+  } else if (obj.category === 'fridge') {
+    addBox(w, h - 0.04, d * 0.92, 0, 0.04 + (h - 0.04) / 2, -d * 0.03, slateMat);
+    const split = h * 0.36;
+    addBox(w * 0.98, split - 0.05, 0.05, 0, 0.05 + (split - 0.05) / 2, d * 0.45, ivoryMat);
+    addBox(w * 0.98, h - split - 0.02, 0.05, 0, split + (h - split) / 2, d * 0.45, ivoryMat);
+    addBox(0.025, h * 0.3, 0.035, w * 0.4, h * 0.62, d * 0.49, charcoalMat, 0, false);
+    addBox(0.025, h * 0.16, 0.035, w * 0.4, h * 0.24, d * 0.49, charcoalMat, 0, false);
+  } else if (obj.category === 'washer') {
+    addBox(w, h, d * 0.94, 0, h / 2, -d * 0.03, ivoryMat);
+    addBox(w * 0.96, h * 0.13, 0.02, 0, h * 0.91, d * 0.45, slateMat, 0, false);
+    const drum = new THREE.Mesh(new THREE.CylinderGeometry(w * 0.31, w * 0.31, 0.04, 28), charcoalMat);
+    drum.rotation.x = Math.PI / 2;
+    drum.position.set(0, h * 0.45, d * 0.45);
+    drum.userData = { objectId: obj.id };
+    group.add(drum);
+  } else if (obj.category === 'ac') {
+    addBox(w, h, d, 0, h / 2, 0, ivoryMat);
+    const isTall = h > w;
+    addBox(w * 0.86, isTall ? h * 0.16 : h * 0.14, 0.015, 0, isTall ? h * 0.82 : h * 0.12, d / 2, charcoalMat, 0, false);
   } else if (obj.category === 'shelf') {
     // Open bookcase with side panels, back panel, 4 shelves, and muted architectural book blocks
     const sideT = 0.036;

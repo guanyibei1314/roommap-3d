@@ -4,17 +4,16 @@ import { pickEvenIndices } from './panGeometry';
 /**
  * Joint room-box solver.
  *
- * Monocular depth networks return disparity that is only known up to a per-frame scale and shift,
- * so no single frame has a metric scale. A box-shaped room does fix it: the camera height above
- * the floor is known, and the lines where floor, walls and ceiling meet do not move under any
- * scale/shift. The solver looks for the one box that explains the disparity of all frames at once
- * and yields each frame's scale/shift as a by-product.
+ * The depth network estimates metres, but its sense of scale is off by a factor that is stable
+ * within a room and varies a little between pictures. The solver looks for the one box that
+ * explains the depth of all pictures at once, using the known height of the camera above the
+ * floor, and finds that factor and the camera's real angle of view along the way.
  */
-export interface DisparityFrame {
+export interface DepthFrame {
   pose: CameraPose;
   aspect: number;
-  /** Relative disparity (higher = closer), row-major `width * height`. */
-  disparity: Float32Array;
+  /** One over the network's depth in metres (higher = closer), row-major `width * height`. */
+  inverseDepth: Float32Array;
   width: number;
   height: number;
   /** Picture areas known to show furniture, which is not part of the walls. */
@@ -36,6 +35,10 @@ export interface RoomSolution {
   box: RoomBox;
   /** Correction to the assumed camera pitch, shared by all frames [rad]. */
   pitchOffset: number;
+  /** Factor on the assumed tangent of the camera's half angle of view, which differs per phone. */
+  viewScale: number;
+  /** Factor from the network's inverse depth to real inverse depth. */
+  depthScale: number;
   /** Mean robust residual, 0 (perfect) .. 1 (the box explains nothing). */
   cost: number;
   /**
@@ -49,6 +52,16 @@ export interface RoomSolution {
 
 export const ASSUMED_ROOM_HEIGHT = 2.7;
 
+/**
+ * How much too far the network sees indoors through a camera with a 66 deg long side: 1.45 on 42
+ * NYU Depth V2 photos (converted to this camera), 1.51 on rendered rooms.
+ */
+const INDOOR_DEPTH_SCALE = 1.5;
+const DEPTH_SCALE_SPREAD = 0.06;
+/** How much the factor varies between pictures of the same room. */
+const FRAME_SCALE_SPREAD = 0.12;
+
+
 /** Stand-in used until (or in case) the real room cannot be solved. */
 export const ASSUMED_ROOM: RoomSolution = {
   box: {
@@ -60,6 +73,8 @@ export const ASSUMED_ROOM: RoomSolution = {
     rotation: 0,
   },
   pitchOffset: 0,
+  viewScale: 1,
+  depthScale: INDOOR_DEPTH_SCALE,
   cost: 1,
   scaleUncertainty: 1,
   heightObserved: false,
@@ -72,7 +87,12 @@ const MAX_WALL_DIST = 7;
 const MIN_HEIGHT = 2;
 const MAX_HEIGHT = 4.5;
 const MAX_PITCH_OFFSET = 0.2;
-const COST_SIGMA = 0.045;
+const MAX_LOG_VIEW_SCALE = 0.35;
+/** Typical error of the depth of a wall, as a fraction. */
+const COST_SIGMA = 0.08;
+/** Being in front of a wall is what furniture does; being behind one is always wrong. */
+const IN_FRONT_WEIGHT = 0.35;
+const BEHIND_WALL_PENALTY = 1.3;
 const TYPICAL_AREA_M2 = 14;
 /** Furniture boxes also contain some wall and floor, so they are not ignored entirely. */
 const FURNITURE_WEIGHT = 0.3;
@@ -84,7 +104,19 @@ const MAX_FRAMES = 16;
 /** All four walls must have been seen. */
 export const MAX_YAW_GAP = (100 * Math.PI) / 180;
 
-// Parameter vector: [minX, maxX, minZ, maxZ, height, rotation, pitchOffset], walls as distances
+/** What is known about the camera's angle of view before looking at the room. */
+export interface ViewScaleHint {
+  /** Expected `RoomSolution.viewScale`. */
+  scale: number;
+  /** Its uncertainty, as a fraction. */
+  spread: number;
+}
+
+/** Typical spread of the angle of view between phones and video modes. */
+export const UNKNOWN_CAMERA: ViewScaleHint = { scale: 1, spread: 0.12 };
+
+// Parameter vector: [minX, maxX, minZ, maxZ, height, rotation, pitchOffset, log viewScale,
+// log depthScale], walls as distances
 type Params = number[];
 
 interface FrameRays {
@@ -100,23 +132,20 @@ interface FrameRays {
 }
 
 interface PreparedFrame extends FrameRays {
-  /** Disparity normalised as `(raw - offset) / range`. */
-  d: Float32Array;
+  inverseDepth: Float32Array;
   /** How much each sample says about walls, floor and ceiling. */
   weight: Float32Array;
-  offset: number;
-  range: number;
 }
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-function prepareFrame(f: DisparityFrame): PreparedFrame | null {
+function prepareFrame(f: DepthFrame): PreparedFrame | null {
   const n = GRID_X * GRID_Y;
   const rx = new Float32Array(n);
   const ry = new Float32Array(n);
-  const d = new Float32Array(n);
+  const inverseDepth = new Float32Array(n);
   const weight = new Float32Array(n).fill(1);
   const tanY = Math.tan((f.pose.fovDeg * Math.PI) / 360);
   const tanX = tanY * f.aspect;
@@ -127,30 +156,23 @@ function prepareFrame(f: DisparityFrame): PreparedFrame | null {
     for (let gx = 0; gx < GRID_X; gx++) {
       const u = 0.04 + (0.92 * gx) / (GRID_X - 1);
       const x = clamp(Math.floor(u * f.width), 0, f.width - 1);
-      const value = f.disparity[y * f.width + x];
-      if (!Number.isFinite(value)) return null;
+      const value = f.inverseDepth[y * f.width + x];
+      if (!(value > 0 && value < Infinity)) return null;
       rx[k] = ((x + 0.5) / f.width - 0.5) * 2 * tanX;
       ry[k] = (0.5 - (y + 0.5) / f.height) * 2 * tanY;
-      d[k] = value;
+      inverseDepth[k] = value;
       if (f.furniture?.some((b) => u > b.x && u < b.x + b.w && v > b.y && v < b.y + b.h)) {
         weight[k] = FURNITURE_WEIGHT;
       }
       k++;
     }
   }
-  const sorted = Float32Array.from(d).sort();
-  const lo = sorted[Math.floor(n * 0.03)];
-  const range = sorted[Math.floor(n * 0.97)] - lo;
-  if (!(range > 1e-4)) return null;
-  for (let i = 0; i < n; i++) d[i] = (d[i] - lo) / range;
   return {
     n,
     rx,
     ry,
-    d,
+    inverseDepth,
     weight,
-    offset: lo,
-    range,
     yaw: f.pose.yaw,
     pitch: f.pose.pitch,
     camX: f.pose.position[0],
@@ -178,12 +200,15 @@ function shellInverseDepth(f: FrameRays, p: Params, out: Float32Array): void {
   const sinY = Math.sin(yaw);
   const cosP = Math.cos(f.pitch + p[6]);
   const sinP = Math.sin(f.pitch + p[6]);
+  const view = Math.exp(p[7]);
 
   for (let i = 0; i < f.n; i++) {
-    const wy = f.ry[i] * cosP + sinP;
-    const pz = f.ry[i] * sinP - cosP;
-    const wx = f.rx[i] * cosY + pz * sinY;
-    const wz = -f.rx[i] * sinY + pz * cosY;
+    const rx = f.rx[i] * view;
+    const ry = f.ry[i] * view;
+    const wy = ry * cosP + sinP;
+    const pz = ry * sinP - cosP;
+    const wx = rx * cosY + pz * sinY;
+    const wz = -rx * sinY + pz * cosY;
     const a = wx > 0 ? wx * iMaxX : -wx * iMinX;
     const b = wz > 0 ? wz * iMaxZ : -wz * iMinZ;
     const c = wy > 0 ? wy * iCeil : -wy * iFloor;
@@ -191,64 +216,68 @@ function shellInverseDepth(f: FrameRays, p: Params, out: Float32Array): void {
   }
 }
 
-/** Robust fit of `disparity = alpha * shell + beta`; returns the mean saturating residual. */
-function fitFrameAffine(
+const logRatio = new Float32Array(GRID_X * GRID_Y);
+
+/**
+ * Compares a picture with the empty box. Its own small scale error `shift` is fitted robustly;
+ * the returned cost is the mean saturating residual.
+ */
+function fitFrameScale(
   f: PreparedFrame,
-  shell: Float32Array
-): { alpha: number; beta: number; cost: number; weight: number } {
-  const { n, d, weight } = f;
-  let alpha = 0;
-  let beta = 0;
-  let cost = 1;
-  let sigma = 0.3;
-  for (let iter = 0; iter < 7; iter++) {
-    let sw = 0;
+  shell: Float32Array,
+  logScale: number
+): { shift: number; cost: number; weight: number } {
+  const { n, inverseDepth, weight } = f;
+  // Positive where something stands in front of the box
+  for (let i = 0; i < n; i++) logRatio[i] = Math.log(inverseDepth[i] / shell[i]) + logScale;
+  const priorWeight = (4 * COST_SIGMA * COST_SIGMA) / (FRAME_SCALE_SPREAD * FRAME_SCALE_SPREAD);
+  let shift = 0;
+  let sigma = 0.35;
+  for (let iter = 0; iter < 6; iter++) {
+    let sw = priorWeight;
     let sx = 0;
-    let sy = 0;
-    let sxx = 0;
-    let sxy = 0;
     for (let i = 0; i < n; i++) {
-      let w = weight[i];
-      if (iter > 0) {
-        const r = d[i] - alpha * shell[i] - beta;
-        const q = 1 + (r * r) / (sigma * sigma);
-        w /= q * q;
-        // Furniture stands in front of the shell; nothing real lies behind it
-        if (r < 0) w *= 1.6;
-      }
+      const e = logRatio[i] - shift;
+      const q = 1 + (e * e) / (sigma * sigma);
+      const w = (weight[i] * (e < 0 ? 1 : IN_FRONT_WEIGHT)) / (q * q);
       sw += w;
-      sx += w * shell[i];
-      sy += w * d[i];
-      sxx += w * shell[i] * shell[i];
-      sxy += w * shell[i] * d[i];
+      sx += w * logRatio[i];
     }
-    const den = sw * sxx - sx * sx;
-    if (den > 1e-9 * sw * sw) {
-      alpha = Math.max(0.02, (sw * sxy - sx * sy) / den);
-    }
-    beta = (sy - alpha * sx) / sw;
-    sigma = Math.max(COST_SIGMA, sigma * 0.55);
+    shift = sx / sw;
+    sigma = Math.max(COST_SIGMA, sigma * 0.6);
   }
   let sum = 0;
   let total = 0;
   for (let i = 0; i < n; i++) {
-    const r = d[i] - alpha * shell[i] - beta;
-    const r2 = (r * r) / (COST_SIGMA * COST_SIGMA);
-    sum += weight[i] * (r < 0 ? (1.6 * r2) / (1.6 * r2 + 1) : r2 / (r2 + 1));
+    const e = logRatio[i] - shift;
+    const e2 = ((e * e) / (COST_SIGMA * COST_SIGMA)) * (e < 0 ? BEHIND_WALL_PENALTY : 1);
+    sum += (weight[i] * e2) / (e2 + 1);
     total += weight[i];
   }
-  cost = sum / total;
-  return { alpha, beta, cost, weight: total };
+  const off = shift / FRAME_SCALE_SPREAD;
+  return { shift, cost: sum / total + 0.02 * off * off, weight: total };
 }
 
 function withinBounds(p: Params): boolean {
   for (let i = 0; i < 4; i++) {
     if (p[i] < MIN_WALL_DIST || p[i] > MAX_WALL_DIST) return false;
   }
-  return p[4] >= MIN_HEIGHT && p[4] <= MAX_HEIGHT && Math.abs(p[6]) <= MAX_PITCH_OFFSET;
+  return (
+    p[4] >= MIN_HEIGHT &&
+    p[4] <= MAX_HEIGHT &&
+    Math.abs(p[6]) <= MAX_PITCH_OFFSET &&
+    Math.abs(p[7]) <= MAX_LOG_VIEW_SCALE
+  );
 }
 
-function makeObjective(frames: PreparedFrame[]): (p: Params) => number {
+/** The wider the view, the smaller things look and the farther away the network believes they are. */
+function expectedLogDepthScale(camera: ViewScaleHint): number {
+  return Math.log(INDOOR_DEPTH_SCALE * camera.scale);
+}
+
+function makeObjective(frames: PreparedFrame[], camera: ViewScaleHint): (p: Params) => number {
+  const expectedView = Math.log(camera.scale);
+  const expectedScale = expectedLogDepthScale(camera);
   const shell = new Float32Array(GRID_X * GRID_Y);
   return (p) => {
     if (!withinBounds(p)) return 10;
@@ -256,7 +285,7 @@ function makeObjective(frames: PreparedFrame[]): (p: Params) => number {
     let total = 0;
     for (const f of frames) {
       shellInverseDepth(f, p, shell);
-      const fit = fitFrameAffine(f, shell);
+      const fit = fitFrameScale(f, shell, p[8]);
       // A picture full of furniture says little about the room
       sum += fit.cost * fit.weight;
       total += fit.weight;
@@ -265,12 +294,21 @@ function makeObjective(frames: PreparedFrame[]): (p: Params) => number {
     const h = (p[4] - ASSUMED_ROOM_HEIGHT) / 1;
     const tilt = p[6] / 0.1;
     const size = Math.log(((p[0] + p[1]) * (p[2] + p[3])) / TYPICAL_AREA_M2);
-    return sum / total + 0.002 * h * h + 0.003 * tilt * tilt + 0.003 * size * size;
+    const view = (p[7] - expectedView) / camera.spread;
+    const scale = (p[8] - expectedScale) / DEPTH_SCALE_SPREAD;
+    return (
+      sum / total +
+      0.002 * h * h +
+      0.1 * tilt * tilt +
+      0.008 * size * size +
+      0.05 * view * view +
+      0.004 * scale * scale
+    );
   };
 }
 
 /** Nelder–Mead simplex minimiser. */
-function minimise(
+export function minimise(
   fn: (p: Params) => number,
   start: Params,
   steps: Params,
@@ -349,7 +387,17 @@ function estimateScaleUncertainty(
 
 function toParams(s: RoomSolution): Params {
   const { box } = s;
-  return [-box.minX, box.maxX, -box.minZ, box.maxZ, box.height, box.rotation, s.pitchOffset];
+  return [
+    -box.minX,
+    box.maxX,
+    -box.minZ,
+    box.maxZ,
+    box.height,
+    box.rotation,
+    s.pitchOffset,
+    Math.log(s.viewScale),
+    Math.log(s.depthScale),
+  ];
 }
 
 export function largestYawGap(yaws: number[]): number {
@@ -362,15 +410,20 @@ export function largestYawGap(yaws: number[]): number {
  * Solves for the room box. Returns `null` when the frames do not look all the way around the room.
  * Takes a few hundred milliseconds, so it is meant for the end of a scan.
  */
-export function solveRoomBox(frames: DisparityFrame[]): RoomSolution | null {
+export function solveRoomBox(
+  frames: DepthFrame[],
+  camera: ViewScaleHint = UNKNOWN_CAMERA
+): RoomSolution | null {
   const usable = frames.map(prepareFrame).filter((f): f is PreparedFrame => f !== null);
   if (usable.length < MIN_FRAMES || largestYawGap(usable.map((f) => f.yaw)) > MAX_YAW_GAP) {
     return null;
   }
   const byYaw = usable.sort((a, b) => a.yaw - b.yaw);
   const prepared = pickEvenIndices(byYaw.length, MAX_FRAMES).map((i) => byYaw[i]);
-  const objective = makeObjective(prepared);
-  const steps: Params = [0.4, 0.4, 0.4, 0.4, 0.25, 0.12, 0.04];
+  const objective = makeObjective(prepared, camera);
+  const startScale = expectedLogDepthScale(camera);
+  const startView = clamp(Math.log(camera.scale), -MAX_LOG_VIEW_SCALE, MAX_LOG_VIEW_SCALE);
+  const steps: Params = [0.4, 0.4, 0.4, 0.4, 0.25, 0.12, 0.04, 0.08, 0.08];
 
   // The camera is often well off-centre, so rooms are seeded with several camera positions
   const starts: { p: Params; value: number }[] = [];
@@ -379,7 +432,7 @@ export function solveRoomBox(frames: DisparityFrame[]): RoomSolution | null {
       for (const fx of SEED_CAMERA_FRACTIONS) {
         for (const fz of SEED_CAMERA_FRACTIONS) {
           for (const rot of [-0.52, 0, 0.52]) {
-            const p = [w * fx, w * (1 - fx), d * fz, d * (1 - fz), ASSUMED_ROOM_HEIGHT, rot, 0];
+            const p = [w * fx, w * (1 - fx), d * fz, d * (1 - fz), ASSUMED_ROOM_HEIGHT, rot, 0, startView, startScale];
             starts.push({ p, value: objective(p) });
           }
         }
@@ -396,17 +449,17 @@ export function solveRoomBox(frames: DisparityFrame[]): RoomSolution | null {
     if (isNew) seeds.push(p);
   }
   const minima = seeds
-    .map((p) => minimise(objective, p, steps, 200))
+    .map((p) => minimise(objective, p, steps, 240))
     .sort((a, b) => a.value - b.value);
   let best = minima[0];
   for (const candidate of minima.slice(0, 3)) {
-    const refined = minimise(objective, candidate.p, steps.map((s) => s * -0.5), 260);
+    const refined = minimise(objective, candidate.p, steps.map((s) => s * -0.5), 320);
     if (refined.value < best.value) best = refined;
   }
-  best = minimise(objective, best.p, steps.map((s) => s * 0.25), 220);
+  best = minimise(objective, best.p, steps.map((s) => s * 0.25), 280);
 
   // Keep the rotation within a quarter turn, relabelling the walls accordingly
-  let [l, r, n, s, height, rotation, pitchOffset] = best.p;
+  let [l, r, n, s, height, rotation, pitchOffset, logView, logScale] = best.p;
   while (rotation > Math.PI / 4) {
     [l, r, n, s] = [n, s, r, l];
     rotation -= Math.PI / 2;
@@ -426,44 +479,59 @@ export function solveRoomBox(frames: DisparityFrame[]): RoomSolution | null {
   return {
     box: { minX: -l, maxX: r, minZ: -n, maxZ: s, height, rotation },
     pitchOffset,
+    viewScale: Math.exp(logView),
+    depthScale: Math.exp(logScale),
     cost: best.value,
     scaleUncertainty: estimateScaleUncertainty(objective, best.p, best.value),
     heightObserved,
   };
 }
 
-/** Converts a frame's relative disparity to metric depth using the solved room as reference. */
+/** The camera pose with the pitch and angle of view that were found along with the room. */
+export function correctedPose(pose: CameraPose, solution: RoomSolution): CameraPose {
+  const tanHalf = Math.tan((pose.fovDeg * Math.PI) / 360) * solution.viewScale;
+  return {
+    ...pose,
+    pitch: pose.pitch + solution.pitchOffset,
+    fovDeg: (Math.atan(tanHalf) * 360) / Math.PI,
+  };
+}
+
+function frameRays(frame: DepthFrame): FrameRays {
+  const { width, height, pose } = frame;
+  const n = width * height;
+  const tanY = Math.tan((pose.fovDeg * Math.PI) / 360);
+  const tanX = tanY * frame.aspect;
+  const rx = new Float32Array(n);
+  const ry = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    rx[i] = (((i % width) + 0.5) / width - 0.5) * 2 * tanX;
+    ry[i] = (0.5 - (Math.floor(i / width) + 0.5) / height) * 2 * tanY;
+  }
+  const [camX, camY, camZ] = pose.position;
+  return { n, rx, ry, yaw: pose.yaw, pitch: pose.pitch, camX, camY, camZ };
+}
+
+/** Converts a frame's depth to real metres with the solved room as reference. */
 export function metricDepthFromRoom(
-  frame: DisparityFrame,
+  frame: DepthFrame,
   solution: RoomSolution
 ): { depth: Float32Array; pose: CameraPose } | null {
   const prepared = prepareFrame(frame);
   if (!prepared) return null;
+  const params = toParams(solution);
   const shell = new Float32Array(prepared.n);
-  shellInverseDepth(prepared, toParams(solution), shell);
-  const fit = fitFrameAffine(prepared, shell);
+  shellInverseDepth(prepared, params, shell);
+  const { shift } = fitFrameScale(prepared, shell, params[8]);
+  const scale = Math.exp(params[8] - shift);
 
-  // Full-resolution shell: nothing in the room can lie behind its walls, floor or ceiling
-  const { width, height } = frame;
-  const n = width * height;
-  const tanY = Math.tan((frame.pose.fovDeg * Math.PI) / 360);
-  const tanX = tanY * frame.aspect;
-  const rays: FrameRays = { ...prepared, n, rx: new Float32Array(n), ry: new Float32Array(n) };
-  for (let i = 0; i < n; i++) {
-    rays.rx[i] = (((i % width) + 0.5) / width - 0.5) * 2 * tanX;
-    rays.ry[i] = (0.5 - (Math.floor(i / width) + 0.5) / height) * 2 * tanY;
+  // Nothing in the room can lie behind its walls, floor or ceiling
+  const rays = frameRays(frame);
+  const limit = new Float32Array(rays.n);
+  shellInverseDepth(rays, params, limit);
+  const depth = new Float32Array(rays.n);
+  for (let i = 0; i < rays.n; i++) {
+    depth[i] = clamp(1 / Math.max(0.08, frame.inverseDepth[i] * scale, limit[i]), 0.4, 12);
   }
-  const limit = new Float32Array(n);
-  shellInverseDepth(rays, toParams(solution), limit);
-
-  const depth = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    const d = (frame.disparity[i] - prepared.offset) / prepared.range;
-    const inv = Math.max((d - fit.beta) / fit.alpha, limit[i]);
-    depth[i] = clamp(1 / Math.max(0.08, inv), 0.4, 12);
-  }
-  return {
-    depth,
-    pose: { ...frame.pose, pitch: frame.pose.pitch + solution.pitchOffset },
-  };
+  return { depth, pose: correctedPose(frame.pose, solution) };
 }

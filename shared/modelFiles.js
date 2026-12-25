@@ -1,8 +1,12 @@
 /** Same-origin path prefix the app loads its on-device models from. */
 export const MODEL_PROXY_PREFIX = '/hf/';
 
-const MODEL_FILE_RE =
-  /^(?:onnx-community\/depth-anything-v2-small|Xenova\/yolos-tiny)\/resolve\/main\/(?:config\.json|preprocessor_config\.json|onnx\/model_quantized\.onnx)$/;
+export const DEPTH_MODEL_ID = 'Rishabh12j/depth-anything-v2-metric-indoor-small-ONNX';
+/** Pinned, so that nobody can swap the file behind the app's back. */
+export const DEPTH_MODEL_REVISION = '9997d351b740748a0e9d6fa9ccd307a2d7553732';
+
+const MODEL_FOLDERS = [`${DEPTH_MODEL_ID}/resolve/${DEPTH_MODEL_REVISION}/`, 'Xenova/yolos-tiny/resolve/main/'];
+const MODEL_FILES = ['config.json', 'preprocessor_config.json', 'onnx/model_quantized.onnx'];
 
 /**
  * Maps a request path to the Hugging Face file behind it, or `null`. Only the files the app
@@ -11,7 +15,8 @@ const MODEL_FILE_RE =
 export function resolveModelFile(pathname) {
   if (!pathname.startsWith(MODEL_PROXY_PREFIX)) return null;
   const file = pathname.slice(MODEL_PROXY_PREFIX.length);
-  return MODEL_FILE_RE.test(file) ? `https://huggingface.co/${file}` : null;
+  const isKnown = MODEL_FOLDERS.some((folder) => MODEL_FILES.some((name) => file === folder + name));
+  return isKnown ? `https://huggingface.co/${file}` : null;
 }
 
 /** Lets the browser run the depth model on several CPU threads (needs SharedArrayBuffer). */

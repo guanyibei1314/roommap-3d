@@ -37,6 +37,7 @@ interface LiveScanViewProps {
   settings: ScanSettings;
   onComplete: (result: RoomScanResult) => void;
   onSwitchToUpload?: () => void;
+  onUpdateSettings: (next: ScanSettings) => void;
 }
 
 const INITIAL_STATS: ExtendedLiveStats = {
@@ -70,7 +71,9 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   settings,
   onComplete,
   onSwitchToUpload,
+  onUpdateSettings,
 }) => {
+  const isTargetScan = settings.liveTarget === 'object';
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const simCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const simRendererRef = useRef<SimRoomRenderer | null>(null);
@@ -425,7 +428,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     const now = new Date();
     const timeTag = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
     try {
-      const result = await mapper.finish(`实时扫描房间 ${timeTag}`, setFinishing, skip.signal);
+      const result = await mapper.finish(`${isTargetScan ? '室外物体' : '实时扫描房间'} ${timeTag}`, setFinishing, skip.signal);
       // Closed in the meantime
       if (mapperRef.current !== mapper) return;
       onComplete(result);
@@ -472,7 +475,18 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
 
   const cameraHint = (() => {
     if (cameraState === 'sim') return '模拟演示流运行中 · 正在实时生成 3D 点云与白模';
+    if (isTargetScan) {
+      if (!settings.vlm.enabled) return '扫描室外物体需要云端识别，请先在设置里打开';
+      if (stats.targetFrame === 'missing') return '没认出目标，请把它放在画面中央';
+      if (stats.targetFrame === 'cut') return '目标没拍全，站远一点，脚下的地面也要拍到';
+      if (stats.turningTooFast) return '走慢一点，画面糊了会测不准';
+      if (stats.coveragePct >= 95) return '已经看到各个面，可以点「完成并保存」';
+      return stats.objectCount > 0
+        ? '继续绕着它走，始终对准中心；走不过去也可以直接保存'
+        : '整个目标和脚下地面都拍进画面，对准它慢慢绕着走';
+    }
     if (stats.turningTooFast) return '转慢一点，画面糊了会认不准家具';
+    if (stats.frameCount > 6 && stats.pitchDeg > -8 && stats.coveragePct < 95) return '手机稍微朝下，让墙脚和地面入镜，尺寸更准';
     if (stats.coveragePct >= 95) {
       return stats.pendingViews > 0 ? '已转满一圈，可以点「完成并保存」，剩余画面会自动补认' : '已转满一圈，可以点「完成并保存」';
     }
@@ -545,6 +559,25 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
       <div className="live-split-body">
         {/* CAMERA + 2D VLM OVERLAY PANE */}
         <section className="live-camera-pane">
+          <div className="live-target-switch" role="group" aria-label="扫描对象">
+            {(
+              [
+                ['room', '室内房间'],
+                ['object', '室外物体 / 建筑'],
+              ] as const
+            ).map(([target, label]) => (
+              <button
+                key={target}
+                className={settings.liveTarget === target ? 'active' : ''}
+                disabled={finishing !== null}
+                onClick={() => {
+                  if (settings.liveTarget !== target) onUpdateSettings({ ...settings, liveTarget: target });
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           {/* Sized like the camera picture, so boxes given in picture coordinates line up */}
           <div className="live-picture" style={{ '--picture-aspect': frameAspect } as React.CSSProperties}>
           {cameraState === 'sim' ? (
@@ -679,7 +712,9 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
 
           {stats.frameCount === 0 && (
             <div className="live-empty-banner">
-              竖屏原地缓慢转一整圈，3D 点云与家具白模将在此实时生长
+              {isTargetScan
+                ? '对准一个物体或建筑，绕着它走，这里会显示它的模型和尺寸'
+                : '竖屏原地缓慢转一整圈，3D 点云与家具白模将在此实时生长'}
             </div>
           )}
         </section>
@@ -690,8 +725,8 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
           <Radio size={26} className="pulse-icon" />
           <p>
             {finishing.total > 0
-              ? `正在补认剩余画面并测量房间 ${finishing.done}/${finishing.total}`
-              : '正在测量房间...'}
+              ? `正在补认剩余画面并测量尺寸 ${finishing.done}/${finishing.total}`
+              : '正在测量尺寸...'}
           </p>
           <button className="btn-secondary" onClick={() => skipFinishRef.current?.abort()}>
             跳过，直接保存
