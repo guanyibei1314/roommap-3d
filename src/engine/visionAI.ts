@@ -471,18 +471,21 @@ export function renderDepthPreview(depth: Float32Array, w: number, h: number): s
   return canvas.toDataURL('image/jpeg', 0.8);
 }
 
+const THUMBNAIL_SIZE = 192;
+
 export function cropBoxFromCanvas(sourceCanvas: HTMLCanvasElement, box: BoundingBox2D): string {
-  const sw = Math.max(16, Math.round(box.w * sourceCanvas.width));
-  const sh = Math.max(16, Math.round(box.h * sourceCanvas.height));
-  const sx = Math.max(0, Math.min(sourceCanvas.width - sw, Math.round(box.x * sourceCanvas.width)));
-  const sy = Math.max(0, Math.min(sourceCanvas.height - sh, Math.round(box.y * sourceCanvas.height)));
+  const { width, height } = sourceCanvas;
+  // A square around the box, so that the object keeps its proportions
+  const side = Math.min(width, height, Math.max(16, Math.round(1.06 * Math.max(box.w * width, box.h * height))));
+  const sx = Math.max(0, Math.min(width - side, Math.round((box.x + box.w / 2) * width - side / 2)));
+  const sy = Math.max(0, Math.min(height - side, Math.round((box.y + box.h / 2) * height - side / 2)));
 
   const out = document.createElement('canvas');
-  out.width = 128;
-  out.height = 128;
+  out.width = THUMBNAIL_SIZE;
+  out.height = THUMBNAIL_SIZE;
   const ctx = out.getContext('2d')!;
-  ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, 128, 128);
-  return out.toDataURL('image/jpeg', 0.8);
+  ctx.drawImage(sourceCanvas, sx, sy, side, side, 0, 0, THUMBNAIL_SIZE, THUMBNAIL_SIZE);
+  return out.toDataURL('image/jpeg', 0.82);
 }
 
 /**
@@ -767,7 +770,7 @@ export async function processKeyframesVision(
     let ai: AiDepthResult | null = null;
     if (hasDepth) {
       try {
-        ai = toDepthResult(await runDepth(fullCanvas, aspect), pose, aspect);
+        ai = toDepthResult(await runDepth(fullCanvas, aspect), pose, aspect, 192);
       } catch (e) {
         console.warn('Depth inference failed on frame', i, e);
       }

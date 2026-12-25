@@ -163,12 +163,12 @@ export async function reconstructAndFitRoom(
   const halfW = structure.width / 2;
   const halfD = structure.depth / 2;
 
-  const voxelCloud = new VoxelPointCloud(0.045, 52000);
+  const voxelCloud = new VoxelPointCloud(0.03, 110000);
   for (const fr of frames) {
     const { depthMap, depthWidth: dw, depthHeight: dh, pose, keyframe } = fr;
     const { data: rgba } = await loadImageToCanvas(keyframe.dataUrl, dw, dh);
-    const targetPerFrame = Math.max(1100, Math.floor(32000 / Math.max(1, frames.length)));
-    const stride = Math.max(2, Math.round(Math.sqrt((dw * dh) / targetPerFrame)));
+    const targetPerFrame = Math.max(2500, Math.floor(90000 / Math.max(1, frames.length)));
+    const stride = Math.max(1, Math.round(Math.sqrt((dw * dh) / targetPerFrame)));
     fuseDepthFrame(
       voxelCloud,
       { depthMap, rgba, width: dw, height: dh, pose, aspect: aspectOf(fr), frameIdx: keyframe.index },

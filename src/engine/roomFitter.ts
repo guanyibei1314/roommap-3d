@@ -230,6 +230,11 @@ export function normalizeObjectCategoryAndSize(obj: FittedObject3D): FittedObjec
     return obj;
   }
 
+  if (/电视柜/.test(name)) {
+    obj.category = 'cabinet';
+    obj.size[1] = Math.min(obj.size[1], 0.7);
+  }
+
   if (isWallOpening(obj.category)) {
     const isDoor = obj.category === 'door';
     obj.supportSurface = 'wall';
@@ -372,7 +377,8 @@ export function fuseDepthFrame(
 ): void {
   const { depthMap, rgba, width, height, pose, aspect } = frame;
   const { stride, weight, topY } = options;
-  const edgeMask = computeDepthEdgeMask(depthMap, width, height, 0.14);
+  // The finer the map, the smaller the step between neighbours at the same edge
+  const edgeMask = computeDepthEdgeMask(depthMap, width, height, (0.14 * 144) / Math.max(144, width));
   const frameIdx = Math.min(65535, frame.frameIdx);
   for (let y = Math.max(2, Math.floor(height * 0.08)); y < height - 2; y += stride) {
     for (let x = 2; x < width - 2; x += stride) {
@@ -510,48 +516,35 @@ function spreadAlong(centres: number[], widths: number[], total: number): number
   return out;
 }
 
-export function snapTabletopObjects(objects: FittedObject3D[]): void {
-  const surfaces = objects.filter(
-    (o) =>
-      o.category === 'desk' ||
-      o.category === 'table' ||
-      o.category === 'nightstand' ||
-      (o.category === 'cabinet' && o.size[1] < 1.3)
-  );
-  if (surfaces.length === 0) return;
+/** The desk, table or low cabinet that a small thing stands on, if one is near. */
+function surfaceUnder(obj: FittedObject3D, objects: FittedObject3D[]): FittedObject3D | undefined {
+  // Floor lamps ("落地灯") stay on the floor!
+  if (obj.supportSurface === 'wall' || (obj.category === 'lamp' && obj.supportSurface === 'floor')) return undefined;
+  if (obj.supportSurface !== 'tabletop' && obj.placement !== 'on_surface' && !isTabletopCategory(obj.category)) {
+    return undefined;
+  }
+  let nearest: FittedObject3D | undefined;
+  let minDist = obj.placement === 'on_surface' ? 2.4 : 1.55;
+  for (const s of objects) {
+    const isSurface =
+      s.category === 'desk' ||
+      s.category === 'table' ||
+      s.category === 'nightstand' ||
+      (s.category === 'cabinet' && s.size[1] < 1.3);
+    const d = Math.hypot(s.position[0] - obj.position[0], s.position[2] - obj.position[2]);
+    if (isSurface && d < minDist) [nearest, minDist] = [s, d];
+  }
+  return nearest;
+}
 
+export function snapTabletopObjects(objects: FittedObject3D[]): void {
   const grouped = new Map<FittedObject3D, FittedObject3D[]>();
 
   for (const obj of objects) {
-    // Floor lamps ("落地灯") stay on the floor!
-    if (obj.category === 'lamp' && obj.supportSurface === 'floor') continue;
-    const isTop =
-      obj.supportSurface === 'tabletop' ||
-      obj.placement === 'on_surface' ||
-      isTabletopCategory(obj.category);
-    if (!isTop || obj.supportSurface === 'wall') continue;
-
-    let nearest: FittedObject3D | null = null;
-    let minDist = Infinity;
-    for (const s of surfaces) {
-      const d = Math.hypot(s.position[0] - obj.position[0], s.position[2] - obj.position[2]);
-      if (d < minDist) {
-        minDist = d;
-        nearest = s;
-      }
-    }
-
-    const maxReach = obj.placement === 'on_surface' ? 2.4 : 1.55;
-    if (nearest && minDist < maxReach) {
-      obj.supportSurface = 'tabletop';
-      const list = grouped.get(nearest) || [];
-      list.push(obj);
-      grouped.set(nearest, list);
-    } else if (obj.category === 'small_item' && obj.placement !== 'on_surface') {
-      // Nothing to stand on nearby, e.g. a suitcase
-      obj.supportSurface = 'floor';
-      obj.position[1] = 0;
-    }
+    const surface = surfaceUnder(obj, objects);
+    if (!surface) continue;
+    obj.supportSurface = 'tabletop';
+    grouped.set(surface, [...(grouped.get(surface) ?? []), obj]);
   }
 
   for (const [surface, items] of grouped.entries()) {
@@ -609,9 +602,176 @@ function mountOpening(obj: FittedObject3D, { width, depth, height }: RoomStructu
     obj.category === 'door' ? 0 : Number(clamp(obj.position[1], 0, height - obj.size[1] - 0.05).toFixed(2));
 }
 
+/** Smallest gap left between two pieces of furniture [m]. */
+const FURNITURE_GAP = 0.04;
+/** How far a chair may stand under the table it belongs to, and in a room without space for that [m]. */
+const CHAIR_TUCK = 0.22;
+const CHAIR_TUCK_MAX = 0.42;
+/** Sizes are partly typical values, so in a full room a piece may turn out a little smaller. */
+const SHRINK_STEPS = [1, 0.88, 0.76, 0.66];
+/** Leaving the wall a piece was seen at is this much worse than sliding along it. */
+const OFF_WALL_COST = 2.5;
+/** Moves [m] that turning a piece or making it one step smaller has to save to be worth it. */
+const TURN_COST = 0.7;
+const SHRINK_COST = 0.45;
+
+interface Footprint {
+  x: number;
+  z: number;
+  hx: number;
+  hz: number;
+}
+
 /**
- * Intelligent spatial layout solver with strict inner-wall clamping (`WALL_INSET = 0.11m`),
- * inward-facing wall snapping, 10-pass 2D AABB collision separation, chair tucking, and tabletop spreading.
+ * Free spot closest to where `at` is, or the least crowded one if there is none. The closest free
+ * spot always lies on the wanted coordinate or at the edge of an obstacle, on each axis, so
+ * trying those finds it.
+ */
+function closestFreeSpot(
+  at: Footprint,
+  obstacles: Footprint[],
+  { width, depth }: RoomStructure,
+  weight: [number, number]
+): { x: number; z: number; cost: number; overlap: number } {
+  const maxX = Math.max(0, width / 2 - at.hx - WALL_INSET);
+  const maxZ = Math.max(0, depth / 2 - at.hz - WALL_INSET);
+  const coordinates = (wanted: number, limit: number, edges: number[]) => [
+    ...new Set([wanted, -limit, limit, ...edges].map((v) => clamp(v, -limit, limit))),
+  ];
+  const xs = coordinates(at.x, maxX, obstacles.flatMap((o) => [o.x - o.hx - at.hx, o.x + o.hx + at.hx]));
+  const zs = coordinates(at.z, maxZ, obstacles.flatMap((o) => [o.z - o.hz - at.hz, o.z + o.hz + at.hz]));
+  let best = { x: at.x, z: at.z, cost: Infinity, overlap: Infinity };
+  for (const x of xs) {
+    for (const z of zs) {
+      const cost = Math.hypot((x - at.x) * weight[0], (z - at.z) * weight[1]);
+      if (best.overlap === 0 && cost >= best.cost) continue;
+      let overlap = 0;
+      for (const o of obstacles) {
+        const ox = o.hx + at.hx - Math.abs(o.x - x);
+        const oz = o.hz + at.hz - Math.abs(o.z - z);
+        if (ox > 1e-6 && oz > 1e-6) overlap += ox * oz;
+      }
+      if (overlap < best.overlap || (overlap === best.overlap && cost < best.cost)) best = { x, z, cost, overlap };
+    }
+  }
+  return best;
+}
+
+/**
+ * Gives every piece on the floor a place of its own, as close as possible to where it was seen.
+ * Large and certain pieces choose first; chairs come last, each at the desk or table it is near.
+ */
+function arrangeOnFloor(
+  pieces: FittedObject3D[],
+  structure: RoomStructure,
+  wallOf: (o: FittedObject3D) => WallSide | undefined
+): void {
+  const placed: { obj: FittedObject3D; print: Footprint }[] = [];
+  const chairsAt = new Map<FittedObject3D, number>();
+  for (const o of pieces) {
+    const table = o.category === 'chair' && nearestTable(o, pieces);
+    if (table) chairsAt.set(table, (chairsAt.get(table) ?? 0) + 1);
+  }
+  const rank = (o: FittedObject3D) => (o.category === 'chair' ? -20 : o.category === 'tv' ? -10 : 0) + o.size[0] * o.size[2] * (0.5 + o.confidence);
+
+  for (const obj of [...pieces].sort((a, b) => rank(b) - rank(a))) {
+    let table: FittedObject3D | undefined;
+    if (obj.category === 'chair') {
+      table = nearestTable(obj, placed.map((p) => p.obj));
+      if (table) faceTable(obj, table, chairsAt.get(table) ?? 1);
+    }
+    const obstaclesWith = (tuck: number) =>
+      placed.filter((p) => !standsBelow(p.obj, obj) && !standsBelow(obj, p.obj)).map(({ obj: other, print }) => {
+        const gap = other === table ? -tuck : FURNITURE_GAP;
+        // A stool-sized table still is in the way
+        return { ...print, hx: Math.max(0.05, print.hx + gap), hz: Math.max(0.05, print.hz + gap) };
+      });
+    const obstacles = obstaclesWith(CHAIR_TUCK);
+    const side = wallOf(obj);
+    const alongX = side === 'north' || side === 'south';
+    const weight: [number, number] = side ? (alongX ? [1, OFF_WALL_COST] : [OFF_WALL_COST, 1]) : [1, 1];
+    const [fullW, , fullD] = obj.size;
+    const { rotationY } = obj;
+
+    let best: { x: number; z: number; cost: number; overlap: number; shrink: number; turn: number } | null = null;
+    SHRINK_STEPS.forEach((shrink, step) => {
+      for (const turn of [0, 1]) {
+        const cost = step * SHRINK_COST + turn * TURN_COST;
+        if (best && best.overlap === 0 && best.cost <= cost) continue;
+        obj.size = [fullW * shrink, obj.size[1], fullD * shrink];
+        obj.rotationY = rotationY + (turn * Math.PI) / 2;
+        const [hx, hz] = getWorldHalfExtents(obj);
+        const at = { x: obj.position[0], z: obj.position[2], hx, hz };
+        // A smaller piece still stands with its back to the wall
+        if (side) {
+          const reach = (alongX ? structure.depth / 2 - hz : structure.width / 2 - hx) - WALL_INSET;
+          at[alongX ? 'z' : 'x'] = side === 'north' || side === 'west' ? -reach : reach;
+        }
+        let spot = closestFreeSpot(at, obstacles, structure, weight);
+        if (spot.overlap > 0 && table) spot = closestFreeSpot(at, obstaclesWith(CHAIR_TUCK_MAX), structure, weight);
+        spot.cost += cost;
+        if (!best || spot.overlap < best.overlap - 1e-6 || (spot.overlap <= best.overlap + 1e-6 && spot.cost < best.cost)) {
+          best = { ...spot, shrink, turn };
+        }
+      }
+    });
+    const { x, z, shrink, turn } = best!;
+    // Rounded down, so that rounding cannot bring back an overlap
+    obj.size = [fullW, 0, fullD].map((v, k) =>
+      k === 1 ? obj.size[1] : Math.floor(v * shrink * 100 + 1e-6) / 100
+    ) as [number, number, number];
+    obj.rotationY = rotationY;
+    if (turn) obj.rotationY = turnedIntoRoom(rotationY, x, z);
+    obj.position = [Number(x.toFixed(2)), 0, Number(z.toFixed(2))];
+    clampObjectToRoom(obj, structure);
+    const [hx, hz] = getWorldHalfExtents(obj);
+    placed.push({ obj, print: { x: obj.position[0], z: obj.position[2], hx, hz } });
+  }
+}
+
+/** A TV hangs on the wall or stands on a low cabinet, so it shares its place with what is below. */
+function standsBelow(low: FittedObject3D, tv: FittedObject3D): boolean {
+  return tv.category === 'tv' && low.category !== 'tv' && low.size[1] < 1.1;
+}
+
+/** Of the two ways to turn a piece by a quarter, the one that faces the middle of the room. */
+function turnedIntoRoom(rotationY: number, x: number, z: number): number {
+  const [left, right] = [rotationY - Math.PI / 2, rotationY + Math.PI / 2];
+  const towardsMiddle = (r: number) => -(Math.sin(r) * x + Math.cos(r) * z);
+  return towardsMiddle(left) > towardsMiddle(right) ? left : right;
+}
+
+function nearestTable(chair: FittedObject3D, others: FittedObject3D[]): FittedObject3D | undefined {
+  let best: FittedObject3D | undefined;
+  let bestDist = 1.25;
+  for (const o of others) {
+    if (o.category !== 'desk' && o.category !== 'table') continue;
+    const dist = Math.hypot(o.position[0] - chair.position[0], o.position[2] - chair.position[2]);
+    if (dist < bestDist) [best, bestDist] = [o, dist];
+  }
+  return best;
+}
+
+/** Turns a chair towards its table; the only chair of a desk also moves in front of it. */
+function faceTable(chair: FittedObject3D, table: FittedObject3D, chairCount: number): void {
+  const dx = table.position[0] - chair.position[0];
+  const dz = table.position[2] - chair.position[2];
+  if (chairCount > 1 || table.category === 'table') {
+    chair.rotationY = Math.round(Math.atan2(dx, dz) / (Math.PI / 2)) * (Math.PI / 2);
+    return;
+  }
+  const [sin, cos] = [Math.sin(table.rotationY), Math.cos(table.rotationY)];
+  const lateral = clamp(-dx * cos + dz * sin, -table.size[0] * 0.22, table.size[0] * 0.22);
+  const front = table.size[2] * 0.5 + chair.size[2] * 0.48 + 0.1;
+  chair.position[0] = table.position[0] + sin * front + cos * lateral;
+  chair.position[2] = table.position[2] + cos * front - sin * lateral;
+  chair.rotationY = table.rotationY + Math.PI;
+}
+
+/**
+ * Turns the measured places of furniture into a tidy room: wall-backed pieces stand with their
+ * back to the wall, nothing shares its place with anything else, chairs face their table, and
+ * small things stand on a surface.
  */
 export function refineRoomLayout(
   objects: FittedObject3D[],
@@ -621,7 +781,7 @@ export function refineRoomLayout(
   const halfD = structure.depth / 2;
   const snappedWall = new Map<FittedObject3D, WallSide>();
 
-  // Pass 1: Normalize dims + snap wall-backed floor furniture inside inner wall face
+  // Normalize dims + snap wall-backed floor furniture inside inner wall face
   for (const obj of objects) {
     normalizeObjectCategoryAndSize(obj);
     if (obj.supportSurface === 'tabletop') continue;
@@ -696,107 +856,21 @@ export function refineRoomLayout(
     clampObjectToRoom(obj, structure);
   }
 
-  // Pass 2: 10-pass 2D AABB collision separation across ALL floor objects (zero overlaps!)
-  // A TV hangs on the wall or stands on a low cabinet, so it shares its place with what is below
-  const floorObjs = objects.filter((o) => o.supportSurface === 'floor' && o.category !== 'tv');
-  const gap = 0.08;
-
-  for (let iter = 0; iter < 10; iter++) {
-    for (let i = 0; i < floorObjs.length; i++) {
-      const a = floorObjs[i];
-      for (let j = i + 1; j < floorObjs.length; j++) {
-        const b = floorObjs[j];
-        if (
-          (a.category === 'chair' && (b.category === 'desk' || b.category === 'table')) ||
-          (b.category === 'chair' && (a.category === 'desk' || a.category === 'table'))
-        ) {
-          continue;
-        }
-
-        const [ahx, ahz] = getWorldHalfExtents(a);
-        const [bhx, bhz] = getWorldHalfExtents(b);
-        const dx = b.position[0] - a.position[0];
-        const dz = b.position[2] - a.position[2];
-        const ox = ahx + bhx + gap - Math.abs(dx);
-        const oz = ahz + bhz + gap - Math.abs(dz);
-        if (ox <= 0.008 || oz <= 0.008) continue;
-
-        const areaA = a.size[0] * a.size[2];
-        const areaB = b.size[0] * b.size[2];
-        const wA = areaB / Math.max(0.08, areaA + areaB);
-        const wB = 1 - wA;
-
-        const wallA = snappedWall.get(a);
-        const wallB = snappedWall.get(b);
-        const bothNS = (wallA === 'north' || wallA === 'south') && wallA === wallB;
-        const bothEW = (wallA === 'east' || wallA === 'west') && wallA === wallB;
-
-        const pushAlongX = bothNS ? true : bothEW ? false : ox <= oz;
-        if (pushAlongX) {
-          const dir = dx >= 0 ? 1 : -1;
-          a.position[0] -= dir * ox * wA;
-          b.position[0] += dir * ox * wB;
-        } else {
-          const dir = dz >= 0 ? 1 : -1;
-          a.position[2] -= dir * oz * wA;
-          b.position[2] += dir * oz * wB;
-        }
-
-        clampObjectToRoom(a, structure);
-        clampObjectToRoom(b, structure);
-      }
-    }
-  }
-
-  // Pass 3: Tuck chairs neatly in front of nearby desks/tables facing the desk
-  const desks = objects.filter((o) => o.category === 'desk' || o.category === 'table');
-  const chairsAt = new Map<FittedObject3D, FittedObject3D[]>();
   for (const obj of objects) {
-    if (obj.category !== 'chair') continue;
-    let bestDesk: FittedObject3D | null = null;
-    let bestDist = 1.25;
-    for (const d of desks) {
-      const dist = Math.hypot(d.position[0] - obj.position[0], d.position[2] - obj.position[2]);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestDesk = d;
-      }
-    }
-    if (bestDesk) chairsAt.set(bestDesk, (chairsAt.get(bestDesk) ?? []).concat(obj));
-  }
-  for (const [bestDesk, chairs] of chairsAt) {
-    for (const obj of chairs) {
-      if (chairs.length > 1 || bestDesk.category === 'table') {
-        // Several chairs stand around a table; each faces it from where it was seen
-        const dx = bestDesk.position[0] - obj.position[0];
-        const dz = bestDesk.position[2] - obj.position[2];
-        obj.rotationY = Math.round(Math.atan2(dx, dz) / (Math.PI / 2)) * (Math.PI / 2);
-        continue;
-      }
-      const fwdX = Math.sin(bestDesk.rotationY);
-      const fwdZ = Math.cos(bestDesk.rotationY);
-      const rightX = Math.cos(bestDesk.rotationY);
-      const rightZ = -Math.sin(bestDesk.rotationY);
-
-      const relX = obj.position[0] - bestDesk.position[0];
-      const relZ = obj.position[2] - bestDesk.position[2];
-      const lateral = clamp(relX * rightX + relZ * rightZ, -bestDesk.size[0] * 0.22, bestDesk.size[0] * 0.22);
-      const frontOffset = bestDesk.size[2] * 0.5 + obj.size[2] * 0.48 + 0.1;
-
-      obj.position[0] = Number((bestDesk.position[0] + fwdX * frontOffset + rightX * lateral).toFixed(2));
-      obj.position[1] = 0;
-      obj.position[2] = Number((bestDesk.position[2] + fwdZ * frontOffset + rightZ * lateral).toFixed(2));
-      obj.rotationY = bestDesk.rotationY + Math.PI;
-      clampObjectToRoom(obj, structure);
+    // Nothing to stand on nearby, e.g. a suitcase
+    if (obj.category === 'small_item' && obj.placement !== 'on_surface' && !surfaceUnder(obj, objects)) {
+      obj.supportSurface = 'floor';
     }
   }
+  const floorObjs = objects.filter((o) => o.supportSurface === 'floor');
+  arrangeOnFloor(floorObjs, structure, (o) => snappedWall.get(o));
 
   for (const tv of objects.filter((o) => o.category === 'tv')) {
     const [hx, hz] = getWorldHalfExtents(tv);
     const below = floorObjs.find((o) => {
       const [ohx, ohz] = getWorldHalfExtents(o);
       return (
-        o.size[1] < 1.1 &&
+        standsBelow(o, tv) &&
         o.category !== 'chair' &&
         Math.abs(o.position[0] - tv.position[0]) < (ohx + hx) * 0.8 &&
         Math.abs(o.position[2] - tv.position[2]) < ohz + hz + 0.15
@@ -805,12 +879,7 @@ export function refineRoomLayout(
     tv.position[1] = below ? below.size[1] : 0.7;
   }
 
-  // Final wall-safety clamp on all floor objects
-  for (const obj of floorObjs) {
-    clampObjectToRoom(obj, structure);
-  }
-
-  // Pass 4: Snap & spread tabletop items onto desk/table surfaces
+  // Snap & spread tabletop items onto desk/table surfaces
   snapTabletopObjects(objects);
   return objects;
 }

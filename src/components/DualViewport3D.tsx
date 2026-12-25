@@ -321,7 +321,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     pcCamera.position.set(5.2, 4.7, 5.7);
 
     // While scanning, the phone also runs the camera and the depth network
-    const maxPixelRatio = isLive ? 1.25 : 2;
+    const maxPixelRatio = isLive ? 2 : 2.5;
     const pcRenderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
@@ -989,7 +989,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
         pcGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
         pcGeo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
         const pcMat = new THREE.PointsMaterial({
-          size: 0.055 * Math.max(1, Math.max(scan.structure.width, scan.structure.height) / 7),
+          size: 0.042 * Math.max(1, Math.max(scan.structure.width, scan.structure.height) / 7),
           map: pc.pointDiscTex,
           alphaTest: 0.32,
           transparent: true,
