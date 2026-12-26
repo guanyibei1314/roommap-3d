@@ -2219,3 +2219,7 @@ body,
 @media(max-width:830px){.brand-block>div:nth-child(2){display:none}.hull-launch{font-size:11px;padding:6px}.top-bar{gap:4px}}
 @media(max-width:375px){.brand-block{display:none}}
 @media(max-width:460px){.live-target-switch button{font-size:12px;padding:0 10px}}
+.surface-stats{display:flex;justify-content:space-between;margin:0 0 6px;color:#6ee7d4;font-size:12px;font-variant-numeric:tabular-nums}
+.summary-card .hull-tools {margin:7px 0;justify-content:flex-start}
+.summary-card .hull-tools button {flex:1;padding:8px 4px;justify-content:center;white-space:nowrap}
+@media(max-width:420px){.summary-card .hull-tools button{font-size:12px}.room-size-status{font-size:12px}}

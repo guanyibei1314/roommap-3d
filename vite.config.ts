@@ -2,16 +2,6 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { CROSS_ORIGIN_ISOLATION_HEADERS } from './shared/modelFiles.js';
 
-const EXTERNAL_MODULES = [
-  'react',
-  'react/jsx-runtime',
-  'react-dom/client',
-  'three',
-  'three/examples/jsm/controls/OrbitControls.js',
-  'three/examples/jsm/exporters/GLTFExporter.js',
-  'lucide-react',
-];
-
 export default defineConfig({
   plugins: [react()],
   server: {
@@ -36,12 +26,15 @@ export default defineConfig({
     sourcemap: false,
     cssCodeSplit: false,
     rollupOptions: {
-      external: EXTERNAL_MODULES,
+
       output: {
         entryFileNames: 'assets/app-[hash].js',
         chunkFileNames: 'assets/[name]-[hash].js',
         assetFileNames: 'assets/[name]-[hash][extname]',
         manualChunks(id) {
+          // Serve the boot path locally, including on networks where esm.sh is unreachable.
+          if (id.includes('/node_modules/three/build/')) return 'three';
+          if (id.includes('/node_modules/react') || id.includes('/node_modules/scheduler/')) return 'react';
           if (id.includes('/src/engine/videoExtractor')) return 'video';
           if (id.includes('/src/engine/liveMapper')) return 'live-engine';
           if (id.includes('/src/engine/demoRoom')) return 'demo';

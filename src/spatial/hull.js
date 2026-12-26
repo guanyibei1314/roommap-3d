@@ -145,7 +145,7 @@ function paintMask(a, c) {
   g.putImageData(img, 0, 0);
 }
 // Intersect silhouettes on an orthographic voxel lattice.
-function buildVolume(views, roundSides = false) {
+function buildVolume(views, roundSides = false, fine = false) {
   if (!views[0] || !views[1] || views.some((a) => a && !validMask(a)))
     throw Error('请先检查正面、右侧和各角度的轮廓');
 
@@ -155,7 +155,7 @@ function buildVolume(views, roundSides = false) {
     sx = width / big,
     sy = 1 / big,
     sz = depth / big;
-  const grid = 82,
+  const grid = fine ? 112 : 82,
     nx = 5 + Math.ceil(sx * grid),
     ny = 5 + Math.ceil(sy * grid),
     nz = 5 + Math.ceil(sz * grid),
@@ -283,17 +283,31 @@ function buildVolume(views, roundSides = false) {
       }
     for (let j = 0; j < p.length; j++) p[j] = 0.4 * p[j] + (0.6 * sum[j]) / degree[(j / 3) | 0];
   }
+  // Orthographic visibility maps reject colour samples hidden behind another
+  // surface in the same view (for example the far side of a handle).
+  const visibleDepth=cameras.map(b=>{
+    const nearest=new Float32Array(b.a.w*b.a.h).fill(-Infinity);
+    for(let i=0;i<p.length;i+=3){
+      const k=project(b,p[i],p[i+1],p[i+2]);
+      if(!b.a.mask[k])continue;
+      nearest[k]=Math.max(nearest[k],p[i]*b.dir[0]+p[i+1]*b.dir[1]+p[i+2]*b.dir[2]);
+    }
+    return nearest;
+  });
   let normal = normals(p, indices),
     rgb = new Uint8Array(p.length);
   for (let i = 0; i < p.length; i += 3) {
     let weight = 0,
       c = [0, 0, 0],
       n = normal.subarray(i, i + 3);
-    for (let b of cameras) {
+    for (let j=0;j<cameras.length;j++) {
+      const b=cameras[j];
       let a = b.a,
         k = project(b, p[i], p[i + 1], p[i + 2]);
       if (!a.mask[k]) continue;
-      let w = 0.001 + Math.max(0, dot3(n, b.dir)) ** 6;
+      const facing=p[i]*b.dir[0]+p[i+1]*b.dir[1]+p[i+2]*b.dir[2];
+      if (visibleDepth[j][k]-facing>2/grid)continue;
+      let w = 0.001 + Math.max(0, dot3(n, b.dir)) ** 4;
       for (let j = 0; j < 3; j++) c[j] += w * a.rgba[4 * k + j];
       weight += w;
     }

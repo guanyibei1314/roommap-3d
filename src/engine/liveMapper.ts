@@ -1,4 +1,4 @@
-import {SpatialTracker,trackedDepth,scaleNotice} from '../spatial/tracker';
+import {SpatialTracker,trackedDepth,scaleNotice,withNeighbourSamples} from '../spatial/tracker';
 import {walkBounds,buildSurfaces,type DepthView} from '../spatial/geometry';
 import type {TrackedView} from '../types';
 import type {
@@ -249,13 +249,14 @@ export class LiveRoomMapper {
   private tracker?:SpatialTracker;
   private trackingHint='';
   private walkFrames:DepthView[]=[];
+  private recentViews:TrackedView[]=[];
   private trackedBox?:RoomSolution["box"];
 
   public dispose():void{
     this.generation++;
     this.tracker?.dispose();
     this.tracker=undefined;
-    this.walkFrames=[];this.trackedBox=undefined;
+    this.walkFrames=[];this.trackedBox=undefined;this.recentViews=[];
   }
 
   constructor(settings: ScanSettings, onUpdate: (update: LiveMapperUpdate) => void) {
@@ -329,7 +330,9 @@ export class LiveRoomMapper {
       const gray = toGrayscale(flowRgba, flowW, flowH);
 
       const graySize = `${flowW}x${flowH}`;
-      const prevGray = this.prevGraySize === graySize ? this.prevGray : null;
+      // Moving capture already runs pyramidal flow in the worker. Avoid a second
+      // blocking block-match and horizontal shift search on the main thread.
+      const prevGray = this.isPan && this.prevGraySize === graySize ? this.prevGray : null;
       const flow = prevGray
         ? estimateOpticalFlowBetweenFrames(prevGray, gray, flowW, flowH)
         : { medianDx: 0, medianDy: 0, flowMagMap: new Float32Array(flowW * flowH) };
@@ -380,8 +383,13 @@ export class LiveRoomMapper {
         fovDeg,
       };
       const flowMag = Math.hypot(flow.medianDx, flow.medianDy);
+      const supported = tracked && withNeighbourSamples(tracked,this.recentViews,aspect,flowRgba,flowW,flowH);
+      if(tracked){
+        this.recentViews.push(tracked);
+        if(this.recentViews.length>3)this.recentViews.shift();
+      }
       const planarDepth = {
-        map: tracked?trackedDepth(tracked,flowW,flowH):buildPlanarDfmMetricDepth(gray, flow.flowMagMap, flowMag, flowW, flowH, pose, aspect),
+        map: supported?trackedDepth(supported,flowW,flowH):buildPlanarDfmMetricDepth(gray, flow.flowMagMap, flowMag, flowW, flowH, pose, aspect),
         width: flowW,
         height: flowH,
       };
@@ -391,7 +399,8 @@ export class LiveRoomMapper {
         this.acceptedFrames >= 2 &&
         Math.abs(wrapAngle(this.yaw - last.yaw)) < 0.032 &&
         Math.abs(this.pitch - last.pitch) < 0.032 &&
-        Math.hypot(this.posX - last.x, this.posZ - last.z) < 0.045 &&
+        Math.hypot(this.posX - last.x, this.posZ - last.z,
+          tracked ? tracked.position[1] - (this.trajectory.at(-1)?.position[1] ?? tracked.position[1]) : 0) < 0.045 &&
         flowMag < 1.4;
 
       if(tracked)this.offerView(workCanvas, workW, workH, pose, aspect, planarDepth, now);
@@ -405,7 +414,7 @@ export class LiveRoomMapper {
         this.maybeCaptureKeyframe(workCanvas, pose.frameIndex);
         if(tracked){
           const previous=this.walkFrames.at(-1)?.pose;
-          if(!previous || Math.hypot(this.posX-previous.position[0],this.posZ-previous.position[2])>.08
+          if(!previous || Math.hypot(this.posX-previous.position[0],this.posZ-previous.position[2],tracked.position[1]-previous.position[1])>.08
             || Math.abs(wrapAngle(pose.yaw-previous.yaw))>.12){
             if(this.walkFrames.length>=24)this.walkFrames=this.walkFrames.filter((_,i)=>i%2===0);
             this.walkFrames.push({depthMap:planarDepth.map,rgba:flowRgba,width:flowW,height:flowH,

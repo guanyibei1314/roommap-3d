@@ -1,3 +1,4 @@
+import {coverageScore,WalkKeyframes} from '../spatial/keyframes';
 import {SpatialTracker,trackingAdvice} from '../spatial/tracker';
 import type { RawKeyframe } from '../types';
 import { votePanDirection } from './panGeometry';
@@ -48,18 +49,31 @@ export async function extractKeyframesFromVideo(
   file: File,
   targetCount: number,
   onProgress?: (percent: number, msg: string) => void,
-  walk = false
+  walk = false,
+  signal?:AbortSignal
 ): Promise<RawKeyframe[]> {
   const url = URL.createObjectURL(file);
   const video = document.createElement('video');
+  const abort = () => new DOMException('已取消导入','AbortError');
+  try {
+  signal?.throwIfAborted();
   video.src = url;
   video.muted = true;
   video.playsInline = true;
   video.preload = 'auto';
 
   await new Promise<void>((resolve, reject) => {
-    video.onloadedmetadata = () => resolve();
-    video.onerror = () => reject(new Error('无法解码该视频格式，请尝试手机原相机录制的 MP4/MOV 视频'));
+    const stop=()=>finish(abort());
+    const timer=setTimeout(()=>finish(new Error('视频载入超时，请检查格式')),15000);
+    function finish(err?:Error){
+      clearTimeout(timer);
+      signal?.removeEventListener('abort',stop);
+      video.onloadedmetadata=null;video.onerror=null;
+      if(err)reject(err);else resolve();
+    }
+    signal?.addEventListener('abort',stop,{once:true});
+    video.onloadedmetadata = () => finish();
+    video.onerror = () => finish(new Error('无法解码该视频格式，请尝试手机原相机录制的 MP4/MOV 视频'));
   });
 
   const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 10;
@@ -73,7 +87,6 @@ export async function extractKeyframesFromVideo(
   canvas.height = height;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
-    URL.revokeObjectURL(url);
     throw new Error('浏览器 Canvas 初始化失败');
   }
 
@@ -81,41 +94,45 @@ export async function extractKeyframesFromVideo(
   const safeCount = Math.max(6, Math.min(24, targetCount));
   const keyframes: RawKeyframe[] = [];
 
-  const seekTo = (timeSec: number) =>
-    new Promise<void>((resolve,reject) => {
-      const timer=setTimeout(()=>{video.removeEventListener('seeked',handler);reject(Error('读取视频帧超时'))},10000);
-      const clamped = Math.max(0.05, Math.min(duration - 0.05, timeSec));
-      const handler = () => {
-        clearTimeout(timer);
-        video.removeEventListener('seeked', handler);
-        resolve();
-      };
-      video.addEventListener('seeked', handler);
-      video.currentTime = clamped;
-    });
+  const seekTo = (timeSec: number) => new Promise<void>((resolve,reject)=>{
+    signal?.throwIfAborted();
+    const stop=()=>finish(abort());
+    const ready=()=>finish();
+    const timer=setTimeout(()=>finish(new Error('读取视频帧超时')),10000);
+    function finish(err?:Error){
+      clearTimeout(timer);signal?.removeEventListener('abort',stop);
+      video.removeEventListener('seeked',ready);
+      if(err)reject(err);else resolve();
+    }
+    signal?.addEventListener('abort',stop,{once:true});
+    video.addEventListener('seeked',ready);
+    video.currentTime=Math.max(0,Math.min(Math.max(0,duration-.01),timeSec));
+  });
 
   if(walk){
-    // Track intervening frames too. Keep only a bounded set of pictures for reconstruction.
     const tracker=new SpatialTracker();
+    const stop=()=>tracker.dispose();
     const total=Math.max(3,Math.min(360,Math.ceil(duration*12)));
-    let window=-1;
+    const picks=new WalkKeyframes(safeCount);
+    signal?.addEventListener('abort',stop,{once:true});
     try{
       for(let i=0;i<total;i++){
-        const t=(i+.5)/total*duration;
+        const fraction=(i+.5)/total;
+        const t=fraction*duration;
         await seekTo(t);ctx.drawImage(video,0,0,width,height);
         const tracked=await tracker.step(canvas);
+        signal?.throwIfAborted();
         onProgress?.(Math.round((i+1)*100/total),tracker.hint);
         if(!tracked)continue;
-        const slot=Math.floor(i*safeCount/total);
-        if(slot===window && keyframes.length>=3)continue;
-        if(keyframes.length>=safeCount)break;
-        window=slot;
-        keyframes.push({index:keyframes.length,timestamp:t,width,height,tracked,dataUrl:canvas.toDataURL('image/jpeg',.87)});
+        const score=coverageScore(tracked,computeSharpness(ctx,width,height));
+        picks.offer(fraction,score,()=>({index:0,timestamp:t,width,height,tracked,dataUrl:canvas.toDataURL('image/jpeg',.89)}));
       }
-      if(keyframes.length<3)throw Error(trackingAdvice);
-      return keyframes;
+      const result=picks.frames();
+      if(result.length<3)throw Error(trackingAdvice);
+      return result;
     }finally{
-      tracker.dispose();URL.revokeObjectURL(url);
+      signal?.removeEventListener('abort',stop);
+      tracker.dispose();
     }
   }
 
@@ -176,9 +193,12 @@ export async function extractKeyframesFromVideo(
     );
   }
 
-  URL.revokeObjectURL(url);
   const panDirection = votePanDirection(panFlows);
   return keyframes.map((kf) => ({ ...kf, panDirection }));
+  } finally {
+    video.pause();video.removeAttribute('src');video.load();
+    URL.revokeObjectURL(url);
+  }
 }
 
 /**

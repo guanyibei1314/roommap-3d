@@ -12,11 +12,13 @@ export function surfaceMesh(
   geo.setIndex(new THREE.BufferAttribute(surface.indices, 1));
   geo.computeVertexNormals();
   const clay = mode === 'clay';
-  const mat = new THREE.MeshStandardMaterial({
-    roughness: 0.86,
-    color: clay ? 0xd8e1e8 : 0xffffff,
-    side: THREE.DoubleSide,
-  });
+  // Camera textures already include scene lighting. Re-lighting them darkens
+  // back-facing fragments and exaggerates seams between neighbouring patches.
+  const mat = surface.source !== 'silhouette' && !clay
+    ? new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, toneMapped:false })
+    : new THREE.MeshStandardMaterial({
+        roughness: 0.86, color: clay ? 0xd8e1e8 : 0xffffff, side: THREE.DoubleSide,
+      });
   const mesh = new THREE.Mesh(geo, mat);
   if (!clay) {
     const linear = surface.colors.map((value) =>
@@ -74,7 +76,7 @@ export function objectGroup(
   mesh.scale.fromArray(o.size);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
-  if (selected) mesh.material.emissive.setHex(0x123849);
+  if (selected && mesh.material instanceof THREE.MeshStandardMaterial) mesh.material.emissive.setHex(0x123849);
   group.add(mesh);
   group.name = o.name;
   group.userData.objectId = mesh.userData.objectId = o.id;
