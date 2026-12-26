@@ -1,3 +1,7 @@
+import { ThemeButton, Emblem } from './components/Experience';
+import type { Intent } from './components/Welcome';
+import {PanelTabs,Projects,Exports,type Tab} from './components/Inspector';
+import { ask, feedback, quiet, runExport } from './experience';
 import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   Box,
@@ -6,7 +10,6 @@ import {
   Download,
   Edit3,
   Eye,
-  FolderOpen,
   Layers,
   Link2,
   Link2Off,
@@ -18,7 +21,6 @@ import {
   Search,
   Settings,
   Sparkles,
-  Trash2,
 } from 'lucide-react';
 import {
   DualViewport3D,
@@ -31,10 +33,10 @@ import {SolidData} from './components/SolidData';
 import {setDimensions} from './spatial/solid';
 import { RoomSizeEditor } from './components/RoomSizeEditor';
 import { createDemoRoomScan } from './engine/demoRoom';
-import { exportSolidSTL, exportFittedRoomGLB, exportPointCloudPLY, exportRoomJSON } from './engine/exporters';
+import { exportSolidSTL, exportFittedRoomGLB } from './engine/exporters';
 import {calibrateReference} from './spatial/geometry';
 import { resizeScan } from './engine/roomFitter';
-import { deleteSavedScan, listSavedScans, saveScanToLocal } from './engine/storage';
+import { type Project, summaryOf, loadProject, deleteSavedScan, saveScanToLocal } from './engine/storage';
 import type { FittedObject3D, RoomScanResult, ScanSettings } from './types';
 
 const LiveScanView = lazy(() =>
@@ -93,9 +95,24 @@ function loadInitialSettings(): ScanSettings {
   }
 }
 
-export function App() {
+type WorkspaceProps={
+  lobby:boolean;
+  command:{to:Intent;id?:string};
+  onHome:()=>void;
+  savedScans:Project[];
+  setSavedScans:React.Dispatch<React.SetStateAction<Project[]>>;
+};
+export function App({lobby,command,onHome,savedScans,setSavedScans}:WorkspaceProps) {
   const [demoScan] = useState<RoomScanResult>(() => createDemoRoomScan());
-  const [savedScans, setSavedScans] = useState<RoomScanResult[]>([]);
+  const [pane,setPane]=useState<Tab>('info');
+  const [large,setLarge]=useState(false);
+  const [pending,setPending]=useState(false);
+  const switchPanel=(tab:Tab)=>{
+    setPane(tab);
+    if(tab==='info')resizeTray(false);
+    inspector.current?.scrollTo(0,0);
+  };
+
   const [activeScan, setActiveScan] = useState<RoomScanResult>(demoScan);
 
   const [hullTarget,setHullTarget] = useState<FittedObject3D|null|undefined>(undefined);
@@ -119,9 +136,27 @@ export function App() {
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
   const inspector=React.useRef<HTMLElement>(null);
-  useEffect(()=>{inspector.current?.scrollTo(0,0)},[activeScan.id]);
+  useEffect(()=>{inspector.current?.scrollTo(0,0)},[activeScan.id,pane]);
+  // Animate only the tray layer. The WebGL drawing buffer is resized once.
+  const trayTop=React.useRef<number|undefined>(undefined);
+  function resizeTray(next:boolean){
+    if(large===next)return;
+    trayTop.current=inspector.current?.parentElement?.getBoundingClientRect().top;
+    setLarge(next);
+  }
+  React.useLayoutEffect(()=>{
+    const tray=inspector.current?.parentElement, top=trayTop.current;
+    trayTop.current=undefined;
+    if(tray&&top!==undefined&&!quiet()&&tray.animate){
+      const dy=top-tray.getBoundingClientRect().top;
+      if(!dy)return;
+      const slide=tray.animate([{transform:'translateY('+dy+'px)'},{transform:'none'}],{
+        duration:290,easing:'cubic-bezier(.21,.84,.19,1)'
+      });
+      return ()=>slide.cancel();
+    }
+  },[large]);
 
   const [replayFrame, setReplayFrame] = useState<number>(-1);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -131,12 +166,6 @@ export function App() {
   const [scanModalOpen, setScanModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settings, setSettings] = useState<ScanSettings>(loadInitialSettings);
-
-  useEffect(() => {
-    listSavedScans().then((list) => {
-      setSavedScans(list);
-    });
-  }, []);
 
   const updateSettings = (next: ScanSettings) => {
     setSettings(next);
@@ -180,7 +209,7 @@ export function App() {
   }, [activeScan.objects, searchQuery]);
 
   const handleScanComplete = async (result: RoomScanResult) => {
-    setCad(result.objects.some(o=>!o.manualPoint)||!result.surfaces?.length);setActiveScan(result);setMeasureMode(false);setReference(null);
+    switchPanel('info');setCad(result.objects.some(o=>!o.manualPoint)||!result.surfaces?.length);setActiveScan(result);setMeasureMode(false);setReference(null);
     setViewSurface(!result.id.startsWith('detail-'));
     if(result.surfaces?.length) setLayoutMode('whitemodel');
     setSearchQuery('');
@@ -188,20 +217,47 @@ export function App() {
     setSelectedObjectId(result.objects.length===1?result.objects[0].id:null);
     setReplayFrame(-1);
     setIsPlaying(false);
-    try { await saveScanToLocal(result); }
-    catch { window.alert('本地存储不足，结果仍在当前页面，请先导出。');return; }
-    const updated = await listSavedScans();
-    setSavedScans(updated);
+    if(result.isDemo){ feedback('示例已载入');return }
+    feedback('保存到本机','wait');
+    try { await saveScanToLocal(result);feedback('已保存到本机') }
+    catch { feedback('本地存储不足，结果仍在当前页面，请先导出。','error');return; }
+    setSavedScans(list=>[summaryOf(result),...list.filter(r=>r.id!==result.id)]);
   };
 
-  const handleDeleteSaved = async (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    await deleteSavedScan(id);
-    const updated = await listSavedScans();
-    setSavedScans(updated);
-    if (activeScan.id === id) {
-      setCad(true);setActiveScan(demoScan);
-    }
+  const openProject=async (id:string)=>{
+    if(pending)return;
+    setPending(true);
+    try{
+      const s=id===demoScan.id?demoScan:await loadProject(id);
+      setIsPlaying(false);setReplayFrame(-1);setSearchQuery('');setActiveScan(s);
+      setCad(s.objects.some(o=>!o.manualPoint)||!s.surfaces?.length);
+      setLayoutMode(s.surfaces?.length?'whitemodel':'split');
+      setViewSurface(!s.id.startsWith('detail-'));
+      setShowThumbnails(!s.surfaces?.length&&!s.objects.some(o=>o.surface));
+      setSelectedObjectId(s.objects.length===1?s.objects[0].id:null);
+      switchPanel('info');feedback('已打开 '+s.title);
+    }catch{feedback('没有找到该本机项目','error')}
+    finally{setPending(false)}
+  };
+  // A return to the launcher leaves the current model and view intact.
+  const handled=React.useRef<WorkspaceProps['command']|null>(null);
+  React.useLayoutEffect(()=>{
+    if(handled.current===command)return;
+    handled.current=command;
+    if(command.to==='recent'&&command.id)void openProject(command.id);
+    if(command.to==='model')setHullTarget(null);
+    if(command.to==='live')setLiveScanOpen(true);
+    if(command.to==='import')setScanModalOpen(true);
+  },[command]);
+  const handleDeleteSaved=async(id:string)=>{
+    const row=savedScans.find(p=>p.id===id);
+    if(!row||!await ask({title:'删除本机项目？',note:'“'+row.title+'” 将从当前浏览器移除，删除后无法恢复。',action:'删除',danger:true}))return;
+    try{
+      await deleteSavedScan(id);
+      setSavedScans(list=>list.filter(p=>p.id!==id));
+      if(activeScan.id===id){setCad(true);setActiveScan(demoScan);setSelectedObjectId(null);setSearchQuery('');setReplayFrame(-1);setIsPlaying(false)}
+      feedback('本机项目已删除');
+    }catch{feedback('删除失败，请重试','error')}
   };
 
   const commitRename = async (objId: string) => {
@@ -214,28 +270,27 @@ export function App() {
     };
     setActiveScan(nextScan);
     if (!nextScan.isDemo) {
-      await saveScanToLocal(nextScan);
-      setSavedScans(await listSavedScans());
+      try {await saveScanToLocal(nextScan);feedback('名称已更新')}catch{feedback('更名仅保留在本页','error')}
     }
   };
 
   const markPoint=async(point:[number,number,number])=>{
-    const name=window.prompt('输入物体名称')?.trim().slice(0,48);
+    const name=(await ask({title:'输入物体名称',action:'标记定位',initial:''}))?.trim().slice(0,48);
     if(!name)return;
     setLocating(false);
     const item:FittedObject3D={name,manualPoint:true,id:'pin-'+Date.now(),supportSurface:'floor',rawLabel:'manual',
       category:'object',confidence:0,position:point,size:[0,0,0],rotationY:0,frameFirstSeen:0,note:'手动标记的表面位置'};
     const result={...activeScan,objects:[...activeScan.objects,item]};
     setActiveScan(result);setSelectedObjectId(item.id);setSearchQuery('');
-    try{await saveScanToLocal(result);setSavedScans(await listSavedScans())}
-    catch{window.alert('无法保存标记，请先导出当前 JSON')}
+    try{await saveScanToLocal(result);setSavedScans(list=>list.map(p=>p.id===result.id?summaryOf(result):p));feedback('位置已标记')}
+    catch{feedback('无法保存标记，请先导出当前 JSON','error')}
   };
 
   const handleCalibrateSize = async (size: { width: number; depth: number; height: number }) => {
     const nextScan = resizeScan(activeScan, size, 'user');
     setActiveScan(nextScan);
     try{await saveScanToLocal(nextScan);
-    setSavedScans(await listSavedScans());}catch{window.alert('标定仅保留在当前页，请导出 JSON。')}
+    feedback('尺寸已更新');}catch{feedback('标定仅保留在当前页，请导出 JSON。','error')}
   };
 
   const togglePlayReplay = () => {
@@ -253,25 +308,40 @@ export function App() {
 
   const selected=activeScan.objects.find(o=>o.id===selectedObjectId)??(activeScan.structure.kind==='object'?activeScan.objects[0]:null)??null;
   const showLayout=(mode:ViewLayoutMode|'cad')=>{
-    setCad(mode==='cad');setIsPlaying(false);setReplayFrame(-1);setMeasureMode(false);setLocating(false);
+    switchPanel('info');setCad(mode==='cad');setIsPlaying(false);setReplayFrame(-1);setMeasureMode(false);setLocating(false);
     if(mode!=='cad')setLayoutMode(mode);
   };
   const editSolid=async(values:number[])=>{
     if(!selected)return;
     const next=setDimensions(activeScan,selected.id,values);
-    setActiveScan(next);
+    setActiveScan(next);if(next.isDemo)feedback('示例尺寸已更新');
     if(!next.isDemo)try{
-      await saveScanToLocal(next);setSavedScans(await listSavedScans());
-    }catch{window.alert('修改仅保留在当前页，请先导出。')}
+      await saveScanToLocal(next);feedback('尺寸已更新');
+    }catch{feedback('修改仅保留在当前页，请先导出。','error')}
   };
+  const overlay=liveScanOpen||profileOpen||!!partMode||scaleOpen||scanModalOpen||settingsModalOpen||hullTarget!==undefined;
+  const modeIndex=cad?0:layoutMode==='whitemodel'?1:layoutMode==='pointcloud'?2:3;
+  useEffect(()=>{
+    if(!overlay)return;
+    const prev=document.activeElement;
+    function key(e:KeyboardEvent){
+     if(e.key!=='Escape'||document.querySelector('dialog[open]'))return;
+     if(settingsModalOpen)setSettingsModalOpen(false);
+     else if(scaleOpen)setScaleOpen(false);
+     else if(scanModalOpen)document.querySelector<HTMLButtonElement>('.scan-modal .modal-header button')?.click();
+     else if(hullTarget!==undefined)document.querySelector<HTMLButtonElement>('.hull .modal-header button')?.click();
+     else if(partMode)document.querySelector<HTMLButtonElement>('.met-modal header button:last-child')?.click();
+    }
+    window.addEventListener('keydown',key);
+    return ()=>{window.removeEventListener('keydown',key);if(prev instanceof HTMLElement&&prev.isConnected)prev.focus({preventScroll:true})}
+  },[overlay,settingsModalOpen,scaleOpen,scanModalOpen,partMode,hullTarget]);
   return (
-    <div className={'app-shell studio'+(cad?' showing-cad':'')}>
+    <>
+      <div className={'desk'+(cad?' showing-cad':'')+(large?' expanded':'')} inert={overlay||lobby||pending} aria-busy={pending}>
       {/* TOP BAR */}
       <header className="top-bar">
-        <div className="brand-block">
-          <div className="brand-mark">
-            <Box size={18} />
-          </div>
+        <button className="brand-block" title="欢迎页" aria-label="返回欢迎页" onClick={()=>{onHome();setIsPlaying(false)}}>
+          <div className="brand-mark"><Emblem/></div>
           <div>
             <div className="brand-title">
               RoomMap 3D
@@ -279,29 +349,22 @@ export function App() {
             </div>
             <div className="brand-sub">{activeScan.title}</div>
           </div>
-        </div>
+        </button>
 
-        <nav className="layout-switcher" aria-label="视图模式">
-          <button className={cad?'active':''} onClick={()=>showLayout('cad')}><Box size={15}/><span>CAD 实体</span></button>
-          <button className={!cad&&layoutMode==='whitemodel'?'active':''} onClick={()=>{showLayout('whitemodel');setViewSurface(true)}}><Layers size={15}/><span>{activeScan.surfaces?.length?'实拍':'透视'}</span></button>
-          <button className={!cad&&layoutMode==='pointcloud'?'active':''} onClick={()=>showLayout('pointcloud')}><Sparkles size={15}/><span>点云</span></button>
-          <button className={!cad&&layoutMode==='split'?'active':''} onClick={()=>showLayout('split')}><Columns2 size={15}/><span>对照</span></button>
+        <nav className="layout-switcher" style={{'--pos':modeIndex} as React.CSSProperties} aria-label="视图模式">
+          <button aria-pressed={cad} className={cad?'active':''} onClick={()=>showLayout('cad')}><Box size={15}/><span>CAD 实体</span></button>
+          <button aria-pressed={!cad&&layoutMode==='whitemodel'} className={!cad&&layoutMode==='whitemodel'?'active':''} onClick={()=>{showLayout('whitemodel');setViewSurface(true)}}><Layers size={15}/><span>{activeScan.surfaces?.length?'实拍':'透视'}</span></button>
+          <button aria-pressed={!cad&&layoutMode==='pointcloud'} className={!cad&&layoutMode==='pointcloud'?'active':''} onClick={()=>showLayout('pointcloud')}><Sparkles size={15}/><span>点云</span></button>
+          <button aria-pressed={!cad&&layoutMode==='split'} className={!cad&&layoutMode==='split'?'active':''} onClick={()=>showLayout('split')}><Columns2 size={15}/><span>对照</span></button>
         </nav>
 
         <div className="top-actions">
+          <ThemeButton/>
           <button className="btn-ghost hull-launch" onClick={()=>setHullTarget(null)}>物体建模</button>
-          <button
-            className="btn-ghost hide-sm"
-            onClick={() => setSidebarOpen((v) => !v)}
-            title="切换物体清单面板"
-          >
-            <FolderOpen size={16} />
-            <span>物体 ({activeScan.objects.length})</span>
-          </button>
           <button
             className="icon-btn"
             onClick={() => setSettingsModalOpen(true)}
-            aria-label="识别与扫描设置" title="识别与扫描设置"
+            aria-label="界面与扫描设置" title="界面与扫描设置"
           >
             <Settings size={17} />
           </button>
@@ -313,7 +376,7 @@ export function App() {
             <Camera size={15} />
             <span>导入</span>
           </button>
-          <button className="btn-primary scan-cta" onClick={() => setLiveScanOpen(true)}>
+          <button className="btn-primary scan-cta gleam" onClick={() => setLiveScanOpen(true)}>
             <Radio size={15} />
             <span>实时建图</span>
           </button>
@@ -322,9 +385,9 @@ export function App() {
 
       {/* MAIN WORKSPACE */}
       <main className="workspace-body">
-        <div className="stage-area">
-          {cad?<CadViewport key={activeScan.id} scan={activeScan} selected={selected} paused={liveScanOpen||profileOpen||!!partMode||hullTarget!==undefined}
-            onSelect={id=>{setSelectedObjectId(id);setSidebarOpen(true);inspector.current?.scrollTo(0,0)}}/>:<>
+        <div className="stage-area" data-mode={modeIndex}>
+          {cad?<CadViewport key={activeScan.id} scan={activeScan} selected={selected} paused={overlay||lobby}
+            onSelect={id=>{setSelectedObjectId(id);switchPanel('info')}}/>:<>
           <DualViewport3D
             scan={activeScan}
             useSurface={useSurface}
@@ -335,11 +398,11 @@ export function App() {
             showThumbnails={showThumbnails}
             replayFrame={replayFrame}
             selectedObjectId={selectedObjectId}
-            onSelectObject={(id) => setSelectedObjectId(id)}
+            onSelectObject={(id) => {setSelectedObjectId(id);if(id)switchPanel('tree')}}
             onLocate={locating?markPoint:undefined}
             measureMode={measureMode}
             onMeasureDistanceChange={setReference}
-            paused={liveScanOpen||profileOpen}
+            paused={overlay||lobby}
           />
 
           {/* FLOATING BOTTOM TOOL & REPLAY DOCK */}
@@ -430,17 +493,20 @@ export function App() {
         </div>
 
         {/* RIGHT INSPECTOR / SEMANTIC SEARCH SIDEBAR */}
-        <aside ref={inspector} className={`inspector-panel ${sidebarOpen ? 'open' : 'closed'}`}>
+        <aside className="inspector-panel open">
+          <PanelTabs tab={pane} select={switchPanel} count={activeScan.objects.length} large={large} grow={resizeTray}/>
+          <section ref={inspector} className="panel-content" key={pane} data-panel={pane}>
+          {pane==='info'&&<>
           {cad&&<SolidData key={activeScan.id+'-'+selected?.id+'-'+activeScan.structure.sizeSource} scan={activeScan} item={selected} onClear={()=>setSelectedObjectId(null)} onApply={selected?.part?undefined:editSolid}/>}
           {cad&&<div className="current-tools metric-tools">
             {!selected?.part&&<button onClick={()=>setScaleOpen(true)}><Ruler size={14}/>比例标定</button>}
             {selected?.part?<><button onClick={()=>setPartMode('item')}>编辑特征</button>
-              <button onClick={()=>import('./components/PartStudio').then(m=>m.downloadPart(selected.part!,'step'))}>导出 STEP</button></>:
+              <button onClick={()=>runExport('STEP',async()=> (await import('./components/PartStudio')).downloadPart(selected.part!,'step'))}>导出 STEP</button></>:
               <button onClick={()=>setPartMode(selected&&!selected.manualPoint?'item':'new')}>{selected&&!selected.manualPoint?'转参数零件':'参数零件'}</button>}
           </div>}
           {cad&&selected&&<div className="current-tools">
             {activeScan.structure.kind!=='object'&&<button onClick={()=>setHullTarget(selected)}>用照片重建外形</button>}
-            {!selected.manualPoint&&<button title="选中实体 · 毫米 · Z 轴向上 · 多部件不布尔合并" onClick={()=>exportSolidSTL(selected).catch(e=>window.alert(String(e)))}><Download size={14}/>导出 STL</button>}
+            {!selected.manualPoint&&<button title="选中实体 · 毫米 · Z 轴向上 · 多部件不布尔合并" onClick={()=>runExport('STL',()=>exportSolidSTL(selected))}><Download size={14}/>导出 STL</button>}
           </div>}
           <div className="inspector-section summary-card">
             <div className="meta-line">
@@ -453,14 +519,14 @@ export function App() {
             {activeScan.paper&&<div className="met-report">{activeScan.paper.example?'合成示例':'纸面估算'} · 原始外框 {activeScan.paper.size.join(' × ')} mm · {activeScan.paper.check?'复核差 '+(activeScan.paper.check.read-activeScan.paper.check.known).toFixed(2)+' mm':'未独立复核'}</div>}
             {activeScan.structure.sizeSource==='design'?<div className="met-report">{activeScan.summary}</div>:tracked?<div className="room-size-status warn">
               <span>{activeScan.structure.sizeSource==='reference'?'已按已知间距缩放 · 扫描范围':'相对尺度 · 初始深度按 2 m 估算'}</span>
-              <button className="btn-export" onClick={()=>{
+              <button className="btn-export" onClick={async()=>{
                 if(!measureMode||!reference||!useSurface){
                   setCad(false);setLocating(false);setViewSurface(true);setLayoutMode('whitemodel');setMeasureMode(true);return;
                 }
-                const value=window.prompt('请输入两点的实测间距（米）',reference.toFixed(3));
+                const value=await ask({title:'输入两点实测间距（米）',initial:reference.toFixed(3),action:'另存标定副本'});
                 if(!value)return;
                 try{void handleScanComplete(calibrateReference(activeScan,reference,Number(value)))}
-                catch(e){window.alert(String(e))}
+                catch(e){feedback(String(e),'error')}
               }}>{measureMode&&reference&&useSurface?'输入间距':'两点标定'}</button>
             </div>:<RoomSizeEditor
               key={activeScan.id}
@@ -485,7 +551,10 @@ export function App() {
             )}
           </div>
 
-          <div className="tree-head"><span>模型树 · {activeScan.objects.length}</span><button className="btn-export" onClick={()=>exportFittedRoomGLB(activeScan,false).catch(e=>window.alert(String(e)))}><Download size={13}/> 实体 GLB</button></div>
+          {!cad&&<button className="see-parts" onClick={()=>switchPanel('tree')}><Layers size={16}/>查看模型 · {activeScan.objects.length}</button>}
+          </>}
+          {pane==='tree'&&<>
+          <div className="tree-head"><span>模型树 · {activeScan.objects.length}</span><button className="btn-export" onClick={()=>runExport('GLB',()=>exportFittedRoomGLB(activeScan,false))}><Download size={13}/> 实体 GLB</button></div>
           <div className="search-box">
             <Search size={15} />
             <input
@@ -505,8 +574,9 @@ export function App() {
                 return (
                   <div
                     key={obj.id}
+                    tabIndex={0} role="button" onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==='Enter'||e.key===' ')){e.preventDefault();e.currentTarget.click()}}}
                     className={`obj-item ${isSelected ? 'selected' : ''}`}
-                    onClick={() => {setSelectedObjectId(isSelected ? null : obj.id);if(cad&&!isSelected)inspector.current?.scrollTo(0,0)}}
+                    onClick={() => {setSelectedObjectId(isSelected ? null : obj.id);if(cad&&!isSelected)switchPanel('info')}}
                   >
                     {obj.thumbnailUrl ? (
                       <img src={obj.thumbnailUrl} alt={obj.name} className="obj-thumb" />
@@ -563,7 +633,7 @@ export function App() {
                           {[obj.size[0],obj.size[2],obj.size[1]].map(n=>+n.toFixed(4)).join('×')}m
                         </span>
                       </div>}
-                      {isSelected && !cad && <div className="hull-tools">
+                      {isSelected && !cad && !obj.part && <div className="hull-tools">
                         <span>{obj.manualPoint?'手动定位':obj.surface?(obj.surface.views>1?'多视角轮廓':'单面拟合'):obj.category==='object'?'尺寸拟合':'参数模型'}</span>
                         <button className="btn-ghost" onClick={e=>{e.stopPropagation();setHullTarget(obj)}}>用照片重建外形</button>
                       </div>}
@@ -575,61 +645,14 @@ export function App() {
             )}
           </div>
 
-          {/* SAVED SCANS & EXPORTS */}
-          <div className="inspector-footer">
-            <div className="export-row">
-              <button className="btn-export" title="带贴图的 GLB 内含原始拍摄画面，分享前请先确认隐私" onClick={() => exportFittedRoomGLB(activeScan,useSurface).catch(e=>window.alert(String(e)))}>
-                <Download size={13} /> {useSurface&&activeScan.surfaces?.some(p=>p.texture)?'含贴图 ':''}GLB
-              </button>
-              <button className="btn-export" onClick={() => exportPointCloudPLY(activeScan)}>
-                <Download size={13} /> 导出 .PLY
-              </button>
-              <button className="btn-export" onClick={() => exportRoomJSON(activeScan)}>
-                <Download size={13} /> JSON
-              </button>
-            </div>
-
-            {activeScan.keyframes.length>0 && !activeScan.isDemo && <button className="btn-export" onClick={()=>exportRoomJSON(activeScan,true)}>完整 JSON（包含拍摄画面）</button>}
-            <div className="history-block">
-              <div className="history-title">房间记录（本地存储）</div>
-              <div className="history-chips">
-                <button
-                  className={`history-chip ${activeScan.id === demoScan.id ? 'active' : ''}`}
-                  onClick={() => {
-                    setCad(true);setActiveScan(demoScan);setViewSurface(false);setSearchQuery('');setShowThumbnails(true);
-                    setReplayFrame(-1);
-                    setSelectedObjectId(null);
-                  }}
-                >
-                  示例卧室
-                </button>
-                {savedScans.map((s) => (
-                  <div
-                    key={s.id}
-                    className={`history-chip ${activeScan.id === s.id ? 'active' : ''}`}
-                    onClick={() => {
-                      setCad(s.objects.some(o=>!o.manualPoint)||!s.surfaces?.length);setSearchQuery('');setActiveScan(s);setViewSurface(!s.id.startsWith('detail-'));setShowThumbnails(!s.surfaces?.length&&!s.objects.some(o=>o.surface));
-                      setReplayFrame(-1);
-                      setSelectedObjectId(null);
-                    }}
-                  >
-                    <span>{s.title}</span>
-                    <button
-                      className="chip-del"
-                      title="删除"
-                      onClick={(e) => handleDeleteSaved(s.id, e)}
-                    >
-                      <Trash2 size={11} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
+          </>}
+          {pane==='projects'&&<Projects items={savedScans} current={activeScan.id} demo={summaryOf(demoScan)} open={openProject} remove={handleDeleteSaved}/>}
+          {pane==='export'&&<Exports scan={activeScan} selected={selected}/>}
+          </section>
         </aside>
       </main>
-
-      <Suspense fallback={null}>
+      </div>
+      <Suspense fallback={<div role="status" className="mini-loader">正在打开工具…</div>}>
         {liveScanOpen && (
           <LiveScanView
             open={liveScanOpen}
@@ -679,7 +702,7 @@ export function App() {
           />
         )}
       </Suspense>
-    </div>
+    </>
   );
 }
 

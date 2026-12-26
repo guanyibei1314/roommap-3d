@@ -1,3 +1,4 @@
+import {runExport} from '../experience';
 import React, { useMemo, useState } from 'react';
 import { X, Undo2, Box, Camera } from 'lucide-react';
 import type { RoomScanResult, FittedObject3D } from '../types';
@@ -205,7 +206,7 @@ export default function PartStudio({ item, close, done, startPaper, paper }: Pro
               {+(partVolume(p) / 1000).toFixed(4)} cm³
             </div>
           )}
-          <button className="freecad-button" disabled={!p} onClick={() => p && downloadPart(p, 'FCMacro')}>
+          <button className="freecad-button" disabled={!p} onClick={() => p && runExport('FreeCAD 参数宏', () => downloadPart(p, 'FCMacro'))}>
             下载 FreeCAD 参数宏
           </button>
           <p>
@@ -215,10 +216,10 @@ export default function PartStudio({ item, close, done, startPaper, paper }: Pro
           <p>STEP 保留解析曲面，SCAD 可以继续改参数。每次保存都在本机保留新副本。</p>
         </div>
         <footer>
-          <button disabled={!p} onClick={() => p && downloadPart(p, 'step')}>
+          <button disabled={!p} onClick={() => p && runExport('STEP', () => downloadPart(p, 'step'))}>
             STEP
           </button>
-          <button disabled={!p} onClick={() => p && downloadPart(p, 'scad')}>
+          <button disabled={!p} onClick={() => p && runExport('SCAD', () => downloadPart(p, 'scad'))}>
             SCAD
           </button>
           <button

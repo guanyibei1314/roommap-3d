@@ -20,6 +20,7 @@ export function drawSheet(
   showDimensions: boolean,
   unit: string,
 ) {
+  const ink=typeof document!=='undefined'&&document.documentElement.dataset.skin!=='frost';
   const g = canvas.getContext('2d')!;
   g.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
   g.clearRect(0, 0, width, height);
@@ -44,7 +45,7 @@ export function drawSheet(
     const dir = project(new T.Vector3().setComponent(i, 1)).sub(origin);
     if (dir.length() < 0.01) return;
     dir.normalize();
-    g.strokeStyle = g.fillStyle = ['#d94b49', '#00895f', '#2464d7'][i];
+    g.strokeStyle = g.fillStyle = (ink?['#ff9288','#48e6b4','#82adff']:['#d94b49','#00895f','#2464d7'])[i];
     line(hub, hub.clone().addScaledVector(dir, 18));
     const p = hub.clone().addScaledVector(dir, 27);
     g.fillText(label, p.x, p.y);
@@ -55,7 +56,7 @@ export function drawSheet(
   g.lineWidth = 1;
   if (selected) {
     g.setLineDash([4, 4]);
-    g.strokeStyle = 'rgba(10,94,210,.48)';
+    g.strokeStyle = ink?'#8bd4ffb0':'rgba(10,94,210,.48)';
     for (const bit of [1, 2, 4]) for (let i = 0; i < 8; i++) if (!(i & bit)) line(p[i], p[i + bit]);
     g.setLineDash([]);
   }
@@ -85,7 +86,7 @@ export function drawSheet(
     )
       continue;
     used.push(label);
-    g.strokeStyle = 'rgba(22,83,161,.58)';
+    g.strokeStyle = ink?'#81bde6bb':'rgba(22,83,161,.58)';
     line(a, l.clone().addScaledVector(n, 4));
     line(b, r.clone().addScaledVector(n, 4));
     line(l, r);
@@ -102,11 +103,11 @@ export function drawSheet(
     g.rotate(Math.atan2(dir.y, dir.x) + (dir.x < 0 ? Math.PI : 0));
     g.font = '600 12px ui-monospace,monospace';
     const size = g.measureText(text).width + 12;
-    g.fillStyle = '#f5f9ff';
+    g.fillStyle = ink?'#142944':'#f5f9ff';
     g.beginPath();
     g.roundRect(-size / 2, -9, size, 18, 4);
     g.fill();
-    g.fillStyle = '#1554a5';
+    g.fillStyle = ink?'#afe2ff':'#1554a5';
     g.fillText(text, 0, 0.5);
     g.restore();
   }

@@ -1,3 +1,4 @@
+import { quiet } from '../experience';
 import React, { useEffect, useRef, useState } from 'react';
 import * as T from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
@@ -80,6 +81,7 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
   host.prepend(renderer.domElement);
   renderer.domElement.className = 'cad-webgl';
   renderer.shadowMap.enabled = true;
+  renderer.shadowMap.autoUpdate = false;
   renderer.shadowMap.type = T.PCFSoftShadowMap;
   const scene = new T.Scene(),
     camera = new T.OrthographicCamera(-1, 1, 1, -1, 0.01, 2500);
@@ -115,12 +117,50 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     props.selected && !props.selected.manualPoint ? props.selected : roomBounds(props.scan);
   const activeBounds = () =>
     solo || props.scan.structure.kind === 'object' ? selectedBounds() : roomBounds(props.scan);
+  // A short, interruptible orbit. The drawing always projects the same
+  // camera as the mesh, even between orthographic presets.
+  let glide: ((now: number) => void) | undefined;
+  function jump(next: View | null) {
+    glide = undefined;
+    if (quiet() || props.paused || !width || !height) {
+      fit(next);
+      return;
+    }
+    const a = new T.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
+    const from = controls.target.clone(),
+      startZoom = camera.zoom;
+    fit(next);
+    const target = controls.target.clone();
+    const b = new T.Spherical().setFromVector3(camera.position.clone().sub(target));
+    const zoom = camera.zoom,
+      begin = performance.now();
+    const angle = Math.atan2(Math.sin(b.theta - a.theta), Math.cos(b.theta - a.theta));
+    const s = new T.Spherical();
+    glide = (now) => {
+      const time = quiet() ? 1 : Math.min(1, Math.max(0, (now - begin) / 330));
+      const t = time * time * (3 - 2 * time);
+      s.set(T.MathUtils.lerp(a.radius, b.radius, t), T.MathUtils.lerp(a.phi, b.phi, t), a.theta + t * angle);
+      controls.target.lerpVectors(from, target, t);
+      camera.position.setFromSpherical(s).add(controls.target);
+      camera.zoom = Math.exp(T.MathUtils.lerp(Math.log(startZoom), Math.log(zoom), t));
+      camera.updateProjectionMatrix();
+      controls.update();
+      if (time === 1) glide = undefined;
+      else request();
+    };
+    glide(begin);
+  }
   function update() {
     frame = 0;
     if (!props || props.paused || width < 2 || height < 2) return;
+    glide?.(performance.now());
     camera.updateMatrixWorld();
     camera.getWorldDirection(dir);
-    for (const w of walls) w.mesh.visible = dir.dot(w.normal) > 0.015;
+    for (const w of walls) {
+      const visible = dir.dot(w.normal) > 0.015;
+      if (w.mesh.visible !== visible) renderer.shadowMap.needsUpdate = true;
+      w.mesh.visible = visible;
+    }
     renderer.render(scene, camera);
     drawSheet(
       layer,
@@ -156,7 +196,7 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     camera.updateMatrixWorld();
     const corners = cornersOf(bounds).map((p) => p.applyMatrix4(camera.matrixWorldInverse));
     const ext = new T.Box3().setFromPoints(corners).getSize(new T.Vector3());
-    const pad = height < 320 ? 38 : 68;
+    const pad = Math.max(36, Math.min(80, height * 0.24));
     camera.zoom = Math.min(
       Math.max(40, width - pad - 14) / Math.max(ext.x, 0.0001),
       Math.max(35, height - pad - 54) / Math.max(ext.y, 0.0001),
@@ -165,6 +205,7 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     request();
   }
   function resize() {
+    glide = undefined;
     width = host.clientWidth;
     height = host.clientHeight;
     if (width < 2 || height < 2) return;
@@ -179,6 +220,21 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
   const observer = new ResizeObserver(resize);
   observer.observe(host);
   function sync(p: Props, isolated: boolean, dimensions: boolean) {
+    if (
+      props?.scan === p.scan &&
+      props?.selected === p.selected &&
+      isolated === solo &&
+      props?.paused === p.paused &&
+      props?.unscaled === p.unscaled &&
+      props?.unit === p.unit &&
+      dims === (dimensions && !p.unscaled)
+    ) {
+      props = p;
+      return;
+    }
+    if (p.paused) glide = undefined;
+    if (props?.scan !== p.scan || props?.selected !== p.selected || isolated !== solo)
+      renderer.shadowMap.needsUpdate = true;
     const changed = props?.scan.id !== p.scan.id;
     const prev = props?.selected?.id;
     props = p;
@@ -273,6 +329,7 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
       }
       userMoved = false;
       lastFit = fitKey;
+      glide = undefined;
       fit(view);
     }
     request();
@@ -283,6 +340,7 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     start = 0,
     dragged = false;
   function down(e: PointerEvent) {
+    glide = undefined;
     if (!e.isPrimary) {
       dragged = true;
       return;
@@ -321,9 +379,11 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
   canvas.addEventListener('pointermove', move);
   canvas.addEventListener('pointerup', up);
   canvas.addEventListener('wheel', () => {
+    glide = undefined;
     userMoved = true;
   });
   controls.addEventListener('change', request);
+  window.addEventListener('roommap-skin', request);
   resize();
   return {
     sync,
@@ -331,10 +391,11 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
       view = v;
       setView(v);
       userMoved = false;
-      fit(v);
+      jump(v);
     },
     dispose: () => {
       observer.disconnect();
+      window.removeEventListener('roommap-skin', request);
       cancelAnimationFrame(frame);
       controls.dispose();
       key.shadow.dispose();
@@ -419,7 +480,11 @@ export function CadViewport(props: Props) {
           <Focus size={17} />
         </button>
       </div>
-      <div className="cad-views">
+      <div
+        className="cad-views"
+        data-custom={!view}
+        style={{ '--pos': Math.max(0, Object.keys(views).indexOf(view ?? '')) } as React.CSSProperties}
+      >
         {(Object.keys(views) as View[]).map((k) => (
           <button key={k} aria-pressed={view === k} onClick={() => ref.current?.preset(k)}>
             {views[k]}

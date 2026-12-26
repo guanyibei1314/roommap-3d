@@ -1,3 +1,4 @@
+import {Appearance} from './Experience';
 import React, { useState } from 'react';
 import {
   ChevronDown,
@@ -70,11 +71,11 @@ export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card settings-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" aria-label="界面与扫描设置" className="modal-card settings-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div>
-            <h2>识别与扫描设置</h2>
-            <p className="modal-sub">启用后，选中的拍摄画面会发送到识别服务。关闭时在本机处理。</p>
+            <h2>界面与扫描设置</h2>
+            <p className="modal-sub">更改即时生效，偏好保存在当前浏览器。</p>
           </div>
           <button className="icon-btn" onClick={onClose} aria-label="关闭">
             <X size={18} />
@@ -82,6 +83,7 @@ export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
         </div>
 
         {/* CLOUD VISION RECOGNITION */}
+        <Appearance/>
         <div className="settings-section">
           <div className="sec-title-row">
             <div className="sec-title">
@@ -89,7 +91,7 @@ export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
             </div>
             <label className="switch">
               <input
-                type="checkbox"
+                type="checkbox" aria-label="云端视觉物体识别"
                 checked={settings.vlm.enabled}
                 onChange={(e) => updateVlm({ enabled: e.target.checked })}
               />
@@ -97,6 +99,7 @@ export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
             </label>
           </div>
 
+          <p className="hint">开启后会将选中画面发送到识别服务。关闭时在本机处理。</p>
           {settings.vlm.enabled && (
             <div className="vlm-fields">
               {/* Built-in default option card */}
@@ -245,7 +248,7 @@ export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
 
         <div className="modal-footer">
           <button className="btn-primary" onClick={onClose}>
-            保存设置
+            完成
           </button>
         </div>
       </div>
