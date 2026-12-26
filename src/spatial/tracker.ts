@@ -23,6 +23,7 @@ export function trackedPose(report: Report): TrackedView | undefined {
     yaw: Math.atan2(-R[6], R[8]),
     pitch: Math.asin(Math.max(-1, Math.min(1, -R[7]))),
     rotation: R,
+    landmarks: report.points.filter(q=>q.length===8 && Number.isFinite(q[7])).map(q=>q.slice(2)),
     samples,
   };
 }
@@ -168,4 +169,42 @@ export function trackedDepth(view: TrackedView, w: number, h: number, network?: 
       out[k] = weight ? sum / weight : ref;
     }
   return out;
+}
+
+// Project camera-independent landmarks into the actual target camera. A nearby direct
+// observation wins, and a colour mismatch never contributes geometry. Reproject only
+// original correspondences to prevent interpolated points propagating from view to view.
+export function withNeighbourSamples(
+  target: TrackedView, neighbours: TrackedView[], aspect:number,
+  rgba:Uint8ClampedArray, width:number, height:number
+): TrackedView {
+  if(!neighbours.length) return target;
+  const halfY=Math.tan(verticalFovDeg(aspect)*Math.PI/360);
+  const [cx,cy,cz]=target.position, R=target.rotation;
+  const cell=3, stride=Math.ceil(width/cell);
+  const key=(u:number,v:number)=>Math.floor(u*width/cell)+stride*Math.floor(v*height/cell);
+  const direct=new Map<number,number>();
+  for(const [u,v,d] of target.samples)direct.set(key(u,v),d);
+  const accepted=new Map<number,number[]>();
+  for(const other of neighbours) {
+    const A=other.rotation;
+    if(R[6]*A[6]+R[7]*A[7]+R[8]*A[8]<.75)continue;
+    for(const [px,py,pz,r,g,b] of other.landmarks??[]){
+      const x=px-cx,y=py+cy-1.35,z=pz+cz;
+      const d=R[6]*x+R[7]*y+R[8]*z;
+      if(!(d>.16&&d<12))continue;
+      const u=.5+(R[0]*x+R[1]*y+R[2]*z)/(2*d*aspect*halfY);
+      const v=.5+(R[3]*x+R[4]*y+R[5]*z)/(2*d*halfY);
+      if(!(u>=0&&v>=0&&u<1&&v<1))continue;
+      const id=key(u,v);
+      if(direct.has(id)||(accepted.get(id)?.[2]??Infinity)<=d)continue;
+      const offset=4*(Math.floor(v*height)*width+Math.floor(u*width));
+      const delta=Math.abs(r-rgba[offset])+Math.abs(g-rgba[offset+1])+Math.abs(b-rgba[offset+2]);
+      if(!(delta<70))continue;
+      // Reject background projected directly beside a nearer occluder.
+      if([id-1,id+1,id-stride,id+stride].some(k=>(direct.get(k)??Infinity)*1.12<d))continue;
+      accepted.set(id,[u,v,d]);
+    }
+  }
+  return {...target,samples:target.samples.concat([...accepted.values()])};
 }

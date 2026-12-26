@@ -26,6 +26,7 @@ export default function HullModal({ scan, target, onClose, onComplete }: Props) 
   const [title, setTitle] = useState('我的物体');
   const [height, setHeight] = useState('25');
   const [round, setRound] = useState(false);
+  const [fine,setFine]=useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [brush, setBrush] = useState(0);
@@ -136,7 +137,7 @@ export default function HullModal({ scan, target, onClose, onComplete }: Props) 
       };
       w.postMessage({
         shots: shots.map((s) => s && { w: s.w, h: s.h, mask: s.mask, rgba: s.rgba }),
-        round,
+        round, fine,
       });
     } catch (e) {
       finish();
@@ -343,6 +344,10 @@ export default function HullModal({ scan, target, onClose, onComplete }: Props) 
                     </button>
                   )
                 ))}
+            </div>
+            <div className="hull-tools">
+              <label><input type="checkbox" checked={fine} disabled={busy} onChange={e=>setFine(e.target.checked)}/> 精细网格</label>
+              <span>{fine?'112 格 · 占用更多内存':'82 格 · 适合手机快速预览'}</span>
             </div>
             <p>
               轮廓交集估算外形，无法还原隐藏凹面和内腔。{demo ? '当前含合成图，不写入历史记录。' : ''}

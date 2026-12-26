@@ -39,6 +39,8 @@ export const ScanModal: React.FC<ScanModalProps> = ({
 }) => {
   const [tab, setTab] = useState<InputTab>('video');
   const [roomTitle, setRoomTitle] = useState('我的房间扫描');
+  const extraction = useRef<AbortController|null>(null);
+  useEffect(()=>()=>extraction.current?.abort(),[]);
   const [processing, setProcessing] = useState(false);
   const [progress, setProgress] = useState<PipelineProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -201,19 +203,25 @@ export const ScanModal: React.FC<ScanModalProps> = ({
     if (!file) return;
     setProcessing(true);
     setError(null);
-    setProgress({ stage: 'extracting', percent: 5, message: '正在读取手机视频...' });
+    e.target.value='';
+    const controller=new AbortController();
+    extraction.current=controller;
+    setProgress({ stage: 'extracting', percent: 1, message: '正在读取手机视频...' });
 
     try {
       const keyframes = await extractKeyframesFromVideo(
         file,
         settings.keyframeCount,
         (pct, msg) =>
-          setProgress({ stage: 'extracting', percent: Math.round(pct * 0.14), message: msg }),
-        settings.scanMotion==='walk'
+          setProgress({ stage: 'extracting', percent: 1+Math.round(pct * 0.14), message: msg }),
+        settings.scanMotion==='walk',controller.signal
       );
+      extraction.current=null;
+      controller.signal.throwIfAborted();
       await runFullPipeline(keyframes);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '视频解析失败');
+      extraction.current=null;
+      setError(controller.signal.aborted?null:err instanceof Error ? err.message : '视频解析失败');
       setProcessing(false);
     }
   };
@@ -265,6 +273,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
               <div className="progress-fill" style={{ width: `${progress.percent}%` }} />
             </div>
 
+            {progress.stage==='extracting'&&extraction.current&&<button className="btn-ghost" onClick={()=>extraction.current?.abort()}>取消导入</button>}
             {progress.currentFrameUrl && (
               <div className="hud-previews">
                 <div className="hud-frame-box">

@@ -73,6 +73,7 @@ export interface TrackedView {
   pitch: number;
   rotation: number[];
   samples: number[][]; // u, v, depth in the current camera
+  landmarks?: number[][]; // x, y, z in CV world space and sRGB, transient during capture
 }
 
 export interface RawKeyframe {

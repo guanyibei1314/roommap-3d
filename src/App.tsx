@@ -449,6 +449,10 @@ export function App() {
               <button className={!viewSurface?'btn-primary':'btn-ghost'} onClick={()=>{setLocating(false);setViewSurface(false)}}>家具模型</button>
               <button className="btn-ghost" onClick={()=>{setLayoutMode('whitemodel');setViewSurface(true);setMeasureMode(false);setSelectedObjectId(null);setLocating(!locating)}}>{locating?'取消标记':'点选定位'}</button>
             </div>}
+            {useSurface && <div className="surface-stats">
+              <span>{activeScan.surfaces!.length} 个视角 · {activeScan.surfaces!.reduce((total,p)=>total+p.indices.length/3,0).toLocaleString('zh-CN')} 个三角面</span>
+              <span>{activeScan.surfaces!.some(p=>p.texture)?'原图贴色':'顶点色'}</span>
+            </div>}
             <p className="summary-text">{activeScan.summary}{activeScan.objects.some(o=>o.manualPoint)?' 手动标记 '+activeScan.objects.filter(o=>o.manualPoint).length+' 处。':''}</p>
             <div className="pipeline-tag">{activeScan.pipelineMode}</div>
             {activeScan.vlmError && (

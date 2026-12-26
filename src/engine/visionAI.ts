@@ -1,4 +1,4 @@
-import {trackImages,trackedDepth,scaleNotice} from '../spatial/tracker';
+import {trackImages,trackedDepth,scaleNotice,withNeighbourSamples} from '../spatial/tracker';
 import { sampleObjectColors } from './objectColor';
 import type {
   BoundingBox2D,
@@ -765,11 +765,16 @@ export async function processKeyframesVision(
         console.warn('Depth inference failed on frame', i, e);
       }
     }
-    const depthMap = kf.tracked ? trackedDepth(kf.tracked,ai?.width??flowW,ai?.height??flowH,ai?.depthMap) :
-      ai?.depthMap ??
-      buildPlanarDfmMetricDepth(currGray, flowMagMap, medianFlow, flowW, flowH, pose, aspect);
     const depthWidth = ai?.width ?? flowW;
     const depthHeight = ai?.height ?? flowH;
+    const tracked = kf.tracked && withNeighbourSamples(
+      kf.tracked,
+      keyframes.slice(Math.max(0,i-2),i+3).flatMap(k=>k!==kf && k.tracked ? [k.tracked] : []),
+      aspect, smallRgba, flowW, flowH
+    );
+    const depthMap = tracked ? trackedDepth(tracked,depthWidth,depthHeight,ai?.depthMap) :
+      ai?.depthMap ??
+      buildPlanarDfmMetricDepth(currGray, flowMagMap, medianFlow, flowW, flowH, pose, aspect);
 
     const depthPreviewUrl = renderDepthPreview(depthMap, depthWidth, depthHeight);
 
