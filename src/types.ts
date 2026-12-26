@@ -48,6 +48,7 @@ export interface Detection2D {
 }
 
 export interface CameraPose {
+  rotation?: number[]; // OpenCV world-to-camera when visual tracking is available
   frameIndex: number;
   timestamp: number;
   position: [number, number, number]; // world meters [x, y, z]
@@ -56,7 +57,26 @@ export interface CameraPose {
   fovDeg: number;
 }
 
+export interface Surface {
+  positions: Float32Array;
+  colors: Float32Array; // RGB in sRGB, 0..1
+  indices: Uint32Array;
+  source: 'silhouette' | 'depth' | 'multiview';
+  views: number;
+  uv?: Float32Array;
+  texture?: string; // local JPEG data URL
+}
+
+export interface TrackedView {
+  position: [number, number, number];
+  yaw: number;
+  pitch: number;
+  rotation: number[];
+  samples: number[][]; // u, v, depth in the current camera
+}
+
 export interface RawKeyframe {
+  tracked?: TrackedView;
   index: number;
   timestamp: number;
   width: number;
@@ -93,7 +113,7 @@ export interface RoomStructure {
   /** 'object' = the size is that of a single thing scanned from outside, not of a room. */
   kind?: 'room' | 'object';
   /** Where width/depth come from. Missing on scans saved by older versions. */
-  sizeSource?: 'depth' | 'vlm' | 'assumed' | 'user';
+  sizeSource?: 'silhouette' | 'tracking' | 'reference' | 'depth' | 'vlm' | 'assumed' | 'user';
   sizeErrorPct?: number; // expected width/depth error for sizeSource 'depth'
   heightMeasured?: boolean;
   /** False if an object was only seen from one side, so that its depth is a guess. */
@@ -103,6 +123,8 @@ export interface RoomStructure {
 export type ObjectPlacement = 'against_wall' | 'corner' | 'center' | 'on_surface' | 'on_wall';
 
 export interface FittedObject3D {
+  manualPoint?:boolean; // User-selected contact point, no inferred dimensions
+  surface?: Surface; // normalized object coordinates, bottom centre at the origin
   id: string;
   name: string;
   rawLabel: string;
@@ -129,6 +151,7 @@ export interface ScanKeyframeSummary {
 }
 
 export interface RoomScanResult {
+  surfaces?: Surface[]; // in the same world frame as the point cloud
   id: string;
   title: string;
   createdAt: number;
@@ -188,6 +211,7 @@ export interface LiveVlmOverlayItem {
 }
 
 export interface LiveMapperStats {
+  trackingHint?:string;
   frameCount: number;
   pointCount: number;
   objectCount: number;

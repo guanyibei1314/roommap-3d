@@ -74,7 +74,7 @@ export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
         <div className="modal-header">
           <div>
             <h2>识别与扫描设置</h2>
-            <p className="modal-sub">内置云端视觉识别已默认就绪，开箱即用无需配置</p>
+            <p className="modal-sub">启用后，选中的拍摄画面会发送到识别服务。关闭时在本机处理。</p>
           </div>
           <button className="icon-btn" onClick={onClose} aria-label="关闭">
             <X size={18} />
@@ -135,7 +135,7 @@ export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
                 {advancedOpen && (
                   <div className="vlm-advanced-body">
                     <p className="hint">
-                      如需改用自己的 Gemini 或 OpenAI 兼容视觉模型接口，可在此切换并填写密钥（仅保存在当前浏览器本地）。
+                      如需改用自己的 Gemini 或 OpenAI 兼容视觉模型接口，可在此切换并填写密钥（密钥仅保留在当前页面，刷新后清除）。
                     </p>
                     <div className="seg-control">
                       <button

@@ -2197,3 +2197,25 @@ body,
     padding: 6px 10px;
   }
 }
+
+/* SpatialLab */
+.hull { color:#e2e8f0;line-height:1.55;font-size:13px;max-height:92dvh }
+.hull p,.hull-tools { color:#b6c6dc;font-size:12px }
+.hull p[role=alert] { color:#fdac92;padding:10px 0 }
+.hull-tools { display:flex;gap:6px;justify-content:space-between;align-items:center;flex-wrap:wrap;margin:12px 0 }
+.hull-tools label { display:flex;align-items:center;gap:6px }
+.hull-tools input[type=text],.hull-tools input[type=number] { border:1px solid #334155;background:#0a1120;border-radius:8px;color:#fff;padding:9px;width:44%;font-size:15px }
+.hull-tools input[type=number] {width:68px}
+.hull-grid {display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin:13px 0}
+.hull-grid button {display:grid;place-items:center;gap:4px;border:1px dashed #425573;background:#101e34;border-radius:10px;color:#e3efff;font-size:12px;padding:5px}
+.hull-grid button:has(canvas) {border:1px solid #21bbaf}
+.hull-grid strong,.hull-grid canvas {display:grid;place-items:center;height:clamp(42px,8dvh,88px);width:100%;object-fit:contain;font-size:18px;color:#7ea0c2}
+.hull-submit {margin-top:12px;width:100%;justify-content:center}
+.hull button {min-height:36px}
+.hull button:disabled {opacity:.5}
+.hull .mask-editor {max-width:100%;max-height:46dvh;display:block;margin:auto;touch-action:none;border-radius:8px}
+.hull-launch {white-space:nowrap;color:#86e3dc}
+@media(max-width:1100px){.brand-sub,.pill-badge {display:none}.brand-block{min-width:auto}.top-actions{gap:4px}}
+@media(max-width:830px){.brand-block>div:nth-child(2){display:none}.hull-launch{font-size:11px;padding:6px}.top-bar{gap:4px}}
+@media(max-width:375px){.brand-block{display:none}}
+@media(max-width:460px){.live-target-switch button{font-size:12px;padding:0 10px}}

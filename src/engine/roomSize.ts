@@ -22,6 +22,7 @@ export function describeRoomSize(
 ): RoomSizeStatus | null {
   if (isDemo) return null;
   if (structure.kind === 'object' && structure.sizeSource !== 'user') {
+    if (structure.sizeSource === 'silhouette') return { label:'高度由用户输入，宽深按轮廓推算', unmeasured:true, warn:true };
     if (structure.sizeSource !== 'depth') {
       return { label: '还没有测出目标的尺寸', unmeasured: true, warn: true };
     }
@@ -35,6 +36,10 @@ export function describeRoomSize(
     };
   }
   switch (structure.sizeSource) {
+    case 'tracking':
+      return {label:'跟踪范围 · 初始深度按 2 m 估算，需标定',unmeasured:true,warn:true};
+    case 'reference':
+      return {label:'已按已知间距缩放，显示为扫描范围',unmeasured:false,warn:false};
     case 'user':
       return { label: '已按你输入的实际尺寸校准', unmeasured: false, warn: false };
     case 'depth': {
@@ -69,11 +74,11 @@ export function parseRoomDimension(text: string, min: number, max: number): numb
 /** Sizes the user may enter: rooms have a sensible range, other things can be of any size. */
 export function sizeLimits(structure: RoomStructure): { side: [number, number]; height: [number, number] } {
   return structure.kind === 'object'
-    ? { side: [0.1, 200], height: [0.1, 200] }
+    ? { side: [0.01, 200], height: [0.01, 200] }
     : { side: [MIN_ROOM_SIDE_M, MAX_ROOM_SIDE_M], height: [MIN_ROOM_HEIGHT_M, MAX_ROOM_HEIGHT_M] };
 }
 
 export type ResizableScan = Pick<
   RoomScanResult,
-  'structure' | 'pointCloud' | 'trajectory' | 'objects'
+  'structure' | 'pointCloud' | 'trajectory' | 'objects' | 'surfaces'
 >;
