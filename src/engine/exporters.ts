@@ -75,7 +75,7 @@ export async function createExportRoot(scan: RoomScanResult, useSurface = false)
 
     const floor = new THREE.Mesh(new THREE.BoxGeometry(width, 0.04, depth), floorMat);
     floor.name = 'Floor';
-    floor.position.set(0, -0.02, 0);
+    floor.position.set(scan.structure.center[0], scan.structure.floorY-0.02, scan.structure.center[1]);
     scene.add(floor);
 
     for (const w of walls) {
@@ -84,7 +84,7 @@ export async function createExportRoot(scan: RoomScanResult, useSurface = false)
       const len = Math.hypot(dx, dz);
       const mesh = new THREE.Mesh(new THREE.BoxGeometry(len, w.height, w.thickness), wallMat);
       mesh.name = w.id;
-      mesh.position.set((w.start[0] + w.end[0]) / 2, w.height / 2, (w.start[1] + w.end[1]) / 2);
+      mesh.position.set((w.start[0] + w.end[0]) / 2, scan.structure.floorY+w.height / 2, (w.start[1] + w.end[1]) / 2);
       mesh.rotation.y = -Math.atan2(dz, dx);
       scene.add(mesh);
     }

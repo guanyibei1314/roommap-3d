@@ -19,6 +19,8 @@ export function ProfileStudio({ onClose, onBack, onComplete }: Props) {
   const [paused, setPaused] = useState(false);
   const [height, setHeight] = useState('250'),
     [depth, setDepth] = useState('60');
+  const [given, confirmHeight] = useState(false),
+    [deep, confirmDepth] = useState(false);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [frames, setFrames] = useState(0);
   const [aspect, setAspect] = useState(0.75);
@@ -90,6 +92,7 @@ export function ProfileStudio({ onClose, onBack, onComplete }: Props) {
       return null;
     }
   }, [profile, mode, height, depth, demo]);
+  const ready = demo || (given && (mode === 'revolve' || deep));
   const box = profile?.box;
   return (
     <div className="live-studio-overlay profile-studio">
@@ -118,10 +121,14 @@ export function ProfileStudio({ onClose, onBack, onComplete }: Props) {
           <input
             type="number"
             inputMode="decimal"
-            value={height}
+            value={given || demo ? height : ''}
+            placeholder="高"
             min={1}
             max={10000}
-            onChange={(e) => setHeight(e.target.value)}
+            onChange={(e) => {
+              setHeight(e.target.value);
+              confirmHeight(true);
+            }}
           />
         </label>
         {mode === 'extrude' && (
@@ -131,9 +138,13 @@ export function ProfileStudio({ onClose, onBack, onComplete }: Props) {
               type="number"
               min={1}
               max={10000}
-              value={depth}
+              value={deep || demo ? depth : ''}
+              placeholder="厚"
               inputMode="decimal"
-              onChange={(e) => setDepth(e.target.value)}
+              onChange={(e) => {
+                setDepth(e.target.value);
+                confirmDepth(true);
+              }}
             />
           </label>
         )}
@@ -142,14 +153,7 @@ export function ProfileStudio({ onClose, onBack, onComplete }: Props) {
       <div className="live-split-body">
         <section className="live-camera-pane">
           <div className="live-picture" style={{ '--picture-aspect': aspect } as React.CSSProperties}>
-            <video
-              muted
-              autoPlay
-              playsInline
-              ref={video}
-              className="live-video-el"
-              hidden={paused || demo}
-            />
+            <video muted autoPlay playsInline ref={video} className="live-video-el" hidden={paused || demo} />
             <canvas ref={canvas} className="live-video-el" hidden={!paused && !demo} />
             {box && (
               <div
@@ -183,17 +187,29 @@ export function ProfileStudio({ onClose, onBack, onComplete }: Props) {
                   ? '使用纯色背景，拍全物品并在四周留白'
                   : !scan
                     ? '请输入 1–10000 mm 的尺寸'
-                    : mode === 'revolve'
-                      ? '输入实测高度 · 假设截面为圆形'
-                      : '输入实测高度和厚度 · 沿正面轮廓拉伸'}
+                    : !ready
+                      ? '预览比例 · 请填实测高度' + (mode === 'extrude' ? '和厚度' : '') + '后保存'
+                      : mode === 'revolve'
+                        ? '输入实测高度 · 假设截面为圆形'
+                        : '输入实测高度和厚度 · 沿正面轮廓拉伸'}
             </div>
           )}
         </section>
         <section className="live-3d-pane">
           {scan ? (
             <>
-              <CadViewport scan={scan} selected={scan.objects[0]} onSelect={() => {}} live />
-              <SolidData live scan={scan} item={scan.objects[0]} />
+              <CadViewport
+                unscaled={!ready}
+                scan={scan}
+                selected={scan.objects[0]}
+                onSelect={() => {}}
+                live
+              />
+              {ready ? (
+                <SolidData live scan={scan} item={scan.objects[0]} />
+              ) : (
+                <div className="met-report">未标定 · 仅预览外形，填写上方尺寸后可保存</div>
+              )}
             </>
           ) : (
             <div className="cad-empty">
@@ -213,6 +229,8 @@ export function ProfileStudio({ onClose, onBack, onComplete }: Props) {
           className="live-ctrl-btn"
           onClick={() => {
             setHeight('250');
+            confirmHeight(false);
+            confirmDepth(false);
             setDepth('60');
             setPaused(false);
             if (demo) setDemo(false);
@@ -223,7 +241,7 @@ export function ProfileStudio({ onClose, onBack, onComplete }: Props) {
         </button>
         <button
           className="btn-primary live-finish-btn"
-          disabled={!scan}
+          disabled={!scan || !ready}
           onClick={() => {
             if (!scan) return;
             const now = Date.now();

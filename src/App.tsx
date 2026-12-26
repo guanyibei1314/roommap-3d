@@ -50,6 +50,10 @@ const VlmSettingsModal = lazy(() =>
 const ProfileStudio=lazy(()=>import('./components/ProfileStudio').then(m=>({default:m.ProfileStudio})));
 const HullModal = lazy(() => import('./components/HullModal'));
 
+const PartStudio=lazy(()=>import('./components/PartStudio'));
+const ScaleDialog=lazy(()=>import('./components/ScaleDialog').then(m=>({default:m.ScaleDialog})));
+import './metric.css';
+
 const SETTINGS_KEY = 'roommap3d_settings_v2';
 
 const DEFAULT_SETTINGS: ScanSettings = {
@@ -95,6 +99,8 @@ export function App() {
   const [activeScan, setActiveScan] = useState<RoomScanResult>(demoScan);
 
   const [hullTarget,setHullTarget] = useState<FittedObject3D|null|undefined>(undefined);
+  const [partMode,setPartMode]=useState<'new'|'camera'|'item'|null>(null);
+  const [scaleOpen,setScaleOpen]=useState(false);
   const [viewSurface,setViewSurface] = useState(true);
   const [cad,setCad]=useState(true);
   const useSurface = Boolean(!cad && activeScan.surfaces?.length && viewSurface);
@@ -107,7 +113,7 @@ export function App() {
   useEffect(()=>{setLocating(false);setMeasureMode(false);setReference(null)},[activeScan.id]);
   const [measureMode, setMeasureMode] = useState(false);
   const [reference,setReference]=useState<number|null>(null);
-  const tracked=['tracking','reference'].includes(activeScan.structure.sizeSource??'');
+  const tracked=activeScan.structure.sizeSource==='tracking'||(activeScan.structure.sizeSource==='reference'&&!!activeScan.surfaces?.length&&!activeScan.structure.walls.length);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null);
@@ -228,8 +234,8 @@ export function App() {
   const handleCalibrateSize = async (size: { width: number; depth: number; height: number }) => {
     const nextScan = resizeScan(activeScan, size, 'user');
     setActiveScan(nextScan);
-    await saveScanToLocal(nextScan);
-    setSavedScans(await listSavedScans());
+    try{await saveScanToLocal(nextScan);
+    setSavedScans(await listSavedScans());}catch{window.alert('标定仅保留在当前页，请导出 JSON。')}
   };
 
   const togglePlayReplay = () => {
@@ -317,7 +323,7 @@ export function App() {
       {/* MAIN WORKSPACE */}
       <main className="workspace-body">
         <div className="stage-area">
-          {cad?<CadViewport key={activeScan.id} scan={activeScan} selected={selected} paused={liveScanOpen||profileOpen||hullTarget!==undefined}
+          {cad?<CadViewport key={activeScan.id} scan={activeScan} selected={selected} paused={liveScanOpen||profileOpen||!!partMode||hullTarget!==undefined}
             onSelect={id=>{setSelectedObjectId(id);setSidebarOpen(true);inspector.current?.scrollTo(0,0)}}/>:<>
           <DualViewport3D
             scan={activeScan}
@@ -425,7 +431,13 @@ export function App() {
 
         {/* RIGHT INSPECTOR / SEMANTIC SEARCH SIDEBAR */}
         <aside ref={inspector} className={`inspector-panel ${sidebarOpen ? 'open' : 'closed'}`}>
-          {cad&&<SolidData key={activeScan.id+'-'+selected?.id} scan={activeScan} item={selected} onClear={()=>setSelectedObjectId(null)} onApply={editSolid}/>}
+          {cad&&<SolidData key={activeScan.id+'-'+selected?.id+'-'+activeScan.structure.sizeSource} scan={activeScan} item={selected} onClear={()=>setSelectedObjectId(null)} onApply={selected?.part?undefined:editSolid}/>}
+          {cad&&<div className="current-tools metric-tools">
+            {!selected?.part&&<button onClick={()=>setScaleOpen(true)}><Ruler size={14}/>比例标定</button>}
+            {selected?.part?<><button onClick={()=>setPartMode('item')}>编辑特征</button>
+              <button onClick={()=>import('./components/PartStudio').then(m=>m.downloadPart(selected.part!,'step'))}>导出 STEP</button></>:
+              <button onClick={()=>setPartMode(selected&&!selected.manualPoint?'item':'new')}>{selected&&!selected.manualPoint?'转参数零件':'参数零件'}</button>}
+          </div>}
           {cad&&selected&&<div className="current-tools">
             {activeScan.structure.kind!=='object'&&<button onClick={()=>setHullTarget(selected)}>用照片重建外形</button>}
             {!selected.manualPoint&&<button title="选中实体 · 毫米 · Z 轴向上 · 多部件不布尔合并" onClick={()=>exportSolidSTL(selected).catch(e=>window.alert(String(e)))}><Download size={14}/>导出 STL</button>}
@@ -437,7 +449,9 @@ export function App() {
                 <span>{(activeScan.structure.width * activeScan.structure.depth).toFixed(1)} m²</span>
               )}
             </div>
-            {tracked?<div className="room-size-status warn">
+            {activeScan.scaleReport&&<div className="met-report">比例 × {+activeScan.scaleReport.factor.toFixed(5)} · {activeScan.scaleReport.samples.some(x=>x.verify)?'复核差 '+activeScan.scaleReport.samples.filter(x=>x.verify).map(x=>x.error.toFixed(2)+' mm').join(' / '):'未独立复核'}</div>}
+            {activeScan.paper&&<div className="met-report">{activeScan.paper.example?'合成示例':'纸面估算'} · 原始外框 {activeScan.paper.size.join(' × ')} mm · {activeScan.paper.check?'复核差 '+(activeScan.paper.check.read-activeScan.paper.check.known).toFixed(2)+' mm':'未独立复核'}</div>}
+            {activeScan.structure.sizeSource==='design'?<div className="met-report">{activeScan.summary}</div>:tracked?<div className="room-size-status warn">
               <span>{activeScan.structure.sizeSource==='reference'?'已按已知间距缩放 · 扫描范围':'相对尺度 · 初始深度按 2 m 估算'}</span>
               <button className="btn-export" onClick={()=>{
                 if(!measureMode||!reference||!useSurface){
@@ -644,9 +658,13 @@ export function App() {
           />
         )}
 
+        {partMode&&<PartStudio item={partMode==='item'?selected??undefined:undefined} paper={partMode==='item'?activeScan.paper:undefined} startPaper={partMode==='camera'}
+          close={()=>setPartMode(null)} done={r=>{setPartMode(null);void handleScanComplete(r)}}/>}
+        {scaleOpen&&<ScaleDialog scan={activeScan} onDismiss={()=>setScaleOpen(false)} onDone={r=>{setScaleOpen(false);void handleScanComplete(r)}}/>}
         {profileOpen&&<ProfileStudio onClose={()=>setProfileOpen(false)}
           onBack={()=>{setProfileOpen(false);setHullTarget(null)}} onComplete={handleScanComplete}/>}
         {hullTarget!==undefined && <HullModal scan={activeScan} target={hullTarget}
+          onPart={camera=>{setHullTarget(undefined);setPartMode(camera?'camera':'new')}}
           onProfile={()=>{setHullTarget(undefined);setProfileOpen(true)}}
           onClose={()=>setHullTarget(undefined)} onComplete={result=>{
             setHullTarget(undefined);setShowThumbnails(false);setModelRenderMode('realistic');

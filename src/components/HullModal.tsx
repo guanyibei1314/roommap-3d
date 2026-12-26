@@ -18,14 +18,15 @@ type Props = {
   target: FittedObject3D | null;
   onClose: () => void;
   onProfile: () => void;
+  onPart:(camera:boolean)=>void;
   onComplete: (scan: RoomScanResult) => void;
 };
 
-export default function HullModal({ scan, target, onClose, onComplete, onProfile }: Props) {
+export default function HullModal({ scan, target, onClose, onComplete, onProfile, onPart }: Props) {
   const [shots, setShots] = useState<(Shot | null)[]>(() => headings.map(() => null));
   const [edit, setEdit] = useState<number | null>(null);
   const [title, setTitle] = useState('我的物体');
-  const [height, setHeight] = useState('25');
+  const [height, setHeight] = useState('');
   const [round, setRound] = useState(false);
   const [fine,setFine]=useState(false);
   const [busy, setBusy] = useState(false);
@@ -51,6 +52,7 @@ export default function HullModal({ scan, target, onClose, onComplete, onProfile
     }
   }
   function replace(i: number, s: Shot | null) {
+    if(demo && !s?.c.dataset.demo && !shots.some((a,k)=>k!==i&&a?.c.dataset.demo))setHeight('');
     setShots((prev) => prev.map((a, k) => (k === i ? s : a)));
     setError('');
   }
@@ -265,6 +267,10 @@ export default function HullModal({ scan, target, onClose, onComplete, onProfile
           </>
         ) : (
           <>
+            {!target&&!count&&<div className="met-launch">
+              <button disabled={busy} onClick={()=>onPart(true)}>纸面标定<small>拍照识别尺寸和孔距</small></button>
+              <button disabled={busy} onClick={()=>onPart(false)}>参数零件<small>安装板 · 轴套 · STEP</small></button>
+            </div>}
             {!target&&!count&&<button className="take-profile" disabled={busy} onClick={onProfile}>
               <strong>实时取形</strong><span>相机直接生成旋转体或拉伸体 →</span>
             </button>}
@@ -309,7 +315,7 @@ export default function HullModal({ scan, target, onClose, onComplete, onProfile
                   高{' '}
                   <input
                     type="number"
-                    aria-label="高度厘米"
+                    aria-label="高度厘米" placeholder="实测" inputMode="decimal"
                     value={height}
                     onChange={(e) => setHeight(e.target.value)}
                   />{' '}
@@ -329,7 +335,7 @@ export default function HullModal({ scan, target, onClose, onComplete, onProfile
                     onClick={() => {
                       setShots(headings.map(() => null));
                       setRound(false);
-                      setTitle('我的物体');
+                      setTitle('我的物体');setHeight('');
                     }}
                   >
                     清除示例
@@ -341,7 +347,7 @@ export default function HullModal({ scan, target, onClose, onComplete, onProfile
                       onClick={() => {
                         setShots(angles.map((ang, i) => (i < 8 ? takeMask(bottleView(ang)) : null)));
                         setRound(true);
-                        setTitle('示例瓶');
+                        setTitle('示例瓶');setHeight('25');
                       }}
                     >
                       试用示例
