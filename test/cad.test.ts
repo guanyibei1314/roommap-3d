@@ -8,6 +8,7 @@ import { fuseSightings } from '../src/engine/objectFusion';
 import type { Sighting } from '../src/engine/recognition';
 import { ASSUMED_ROOM } from '../src/engine/roomSolver';
 import { createDefaultRoomStructure } from '../src/engine/roomFitter';
+import { sizeSheet } from '../src/spatial/drawing';
 
 function rectangle(left = 20) {
   const w = 80,
@@ -20,6 +21,22 @@ function rectangle(left = 20) {
 const outline = extractProfile(rectangle())!;
 const demo = createDemoRoomScan();
 describe('orthographic live solids', () => {
+  test('phone viewport offset stays in pixels at room and part zoom levels', () => {
+    const camera = new T.OrthographicCamera();
+    camera.position.z = 10;
+    camera.updateMatrixWorld();
+    for (const [height, gap] of [[477, 7], [271, 17], [800, 7]]) {
+      sizeSheet(camera, 393, height);
+      for (const zoom of [1, 52, 500, 3200]) {
+        camera.zoom = zoom;
+        camera.updateProjectionMatrix();
+        const center = new T.Vector3().project(camera);
+        expect((1 - center.y) * height / 2).toBeCloseTo(height / 2 - gap, 5);
+        expect(center.x).toBeCloseTo(0, 5);
+      }
+    }
+  });
+
   test('rejects an empty, cropped or split subject', () => {
     const frame = rectangle();
     frame.mask.fill(0);

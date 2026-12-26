@@ -3,7 +3,7 @@ import * as T from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Focus, Maximize, BoxSelect, Ruler } from 'lucide-react';
 import { disposeGroupChildren } from './furnitureModels';
-import { drawSheet } from '../spatial/drawing';
+import { drawSheet, sizeSheet } from '../spatial/drawing';
 import { cornersOf, makeSolid, roomBounds } from '../spatial/solid';
 import type { RoomScanResult, FittedObject3D } from '../types';
 
@@ -166,12 +166,7 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     renderer.setSize(width, height, false);
     layer.width = width * scale;
     layer.height = height * scale;
-    camera.left = -width / 2;
-    camera.right = width / 2;
-    // Reserve the bottom strip for the touch controls on compact phones.
-    const shift=height<345?17:7;
-    camera.top = height / 2-shift;
-    camera.bottom = -height / 2-shift;
+    sizeSheet(camera, width, height);
     fit(view);
   }
   const observer = new ResizeObserver(resize);

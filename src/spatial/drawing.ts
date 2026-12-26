@@ -1,6 +1,15 @@
 import * as T from 'three';
 import { cornersOf, mm, type Bounds } from './solid';
 
+/** Leave space for the touch controls in screen pixels, independent of model scale. */
+export function sizeSheet(camera: T.OrthographicCamera, width: number, height: number) {
+  camera.left = -width / 2;
+  camera.right = width / 2;
+  camera.top = height / 2;
+  camera.bottom = -height / 2;
+  camera.setViewOffset(width, height, 0, height < 345 ? 17 : 7, width, height);
+}
+
 export function drawSheet(
   canvas: HTMLCanvasElement,
   camera: T.OrthographicCamera,
