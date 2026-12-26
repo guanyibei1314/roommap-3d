@@ -1,3 +1,5 @@
+import {takeMask} from '../spatial/hull.js';
+import {extractProfile,profileScan} from '../spatial/profile';
 import {SpatialTracker,trackedDepth,scaleNotice,withNeighbourSamples} from '../spatial/tracker';
 import {walkBounds,buildSurfaces,type DepthView} from '../spatial/geometry';
 import type {TrackedView} from '../types';
@@ -213,6 +215,8 @@ export class LiveRoomMapper {
   private objects: FittedObject3D[] = [];
   private overlays: LiveVlmOverlayItem[] = [];
   private overlayYaw = 0;
+  private links=new WeakMap<Sighting,string>();
+  private outlines=new WeakMap<Sighting,FittedObject3D>();
   private recognitionInFlight = 0;
   private lastRecognitionAt = -Infinity;
   private consecutiveFailures = 0;
@@ -617,19 +621,41 @@ export class LiveRoomMapper {
   private canRecognize(v: ViewSlot): boolean {
     if (this.useCloud || !this.usesModels) return true;
     const { state } = modelStatus('detector');
-    return state === 'ready' && v.depthState !== 'running';
+    return (state === 'ready' || state === 'failed') && v.depthState !== 'running';
   }
 
   /** Without a cloud model: the on-device detector, or in zero-download mode a depth heuristic. */
   private async recognizeLocally(v: ViewSlot): Promise<RecognitionReply> {
     const { map, width, height } = v.planarDepth;
-    const detections = this.usesModels
-      ? await detectFurniture(v.canvas, v.frameIdx)
-      : !this.isPan?[]:detectForegroundClustersFromDepth(v.canvas, map, width, height, v.frameIdx).slice(0, 2);
+    const geometry = !this.usesModels || modelStatus('detector').state !== 'ready';
+    let detections=geometry?[]:await detectFurniture(v.canvas,v.frameIdx);
+    // A centred object on a plain background can be modelled even when the
+    // semantic detector has no category for it. Keep it labelled as an estimate.
+    if(!detections.length && !this.isTargetScan){
+      const small=document.createElement('canvas');
+      small.width=Math.round(144*Math.min(1,v.aspect));
+      small.height=Math.round(small.width/v.aspect);
+      small.getContext('2d')!.drawImage(v.canvas,0,0,small.width,small.height);
+      const profile=extractProfile(takeMask(small));
+      if(profile){
+        const {x,y,w,h}=profile.box;
+        if(w*h>.055 && Math.abs(x+w/2-.5)<.2 && Math.abs(y+h/2-.5)<.2){
+          const spin=w*v.aspect<h*.9;
+          const shape=profileScan(profile,spin?'revolve':'extrude',250,60).objects[0];
+          const item:Sighting={
+            name:spin?'旋转体估算':'拉伸体估算',category:'object',rawLabel:'geometry',confidence:.6,
+            box:profile.box,note:spin?'单面轮廓，按圆截面拟合，尺寸待校准':'单面轮廓，厚度假设为高度的 24%，尺寸待校准'
+          };
+          this.outlines.set(item,shape);
+          return {sightings:[item],roomType:'',summary:'',roomHint:{}};
+        }
+      }
+      if(geometry) detections=detectForegroundClustersFromDepth(v.canvas,map,width,height,v.frameIdx).slice(0,2);
+    }
     const sightings: Sighting[] = detections.map((d) => ({
       name: d.zhName,
       category: d.category,
-      rawLabel: d.label,
+      rawLabel: geometry?'geometry':d.label,
       confidence: d.score,
       box: d.box,
     }));
@@ -664,7 +690,10 @@ export class LiveRoomMapper {
       this.consecutiveFailures = 0;
       this.rebuildObjects();
       if (Math.abs(wrapAngle(this.yaw - v.pose.yaw)) <= STALE_OVERLAY_YAW_RAD) {
-        this.overlays = reply.sightings.map(({ name, category, box, note }) => ({ name, category, ...box, note }));
+        this.overlays = reply.sightings.map(s=>({
+          name:s.name,category:s.category,...s.box,note:s.note,
+          objectId:this.links.get(s),confidence:s.rawLabel==='geometry'?undefined:s.confidence
+        }));
         this.overlayYaw = v.pose.yaw;
       }
     } catch (err) {
@@ -888,7 +917,17 @@ export class LiveRoomMapper {
       headingTolerance:
         this.yawOrigin === null ? FLOW_HEADING_TOLERANCE : GYRO_HEADING_TOLERANCE,
       matchBy: this.isPan ? 'bearing' : 'position',
-    });
+    },this.links);
+    for(const view of views)for(const s of view.sightings){
+      const shape=this.outlines.get(s);
+      if(!shape)continue;
+      const obj=this.objects.find(o=>o.id===this.links.get(s)&&o.rawLabel==='geometry');
+      if(!obj||obj.surface)continue;
+      obj.surface=shape.surface;
+      const k=obj.size[1]/shape.size[1];
+      obj.size=[shape.size[0]*k,obj.size[1],shape.size[2]*k];
+      obj.rotationY=view.pose.yaw-this.solution.box.rotation;
+    }
   }
 
   /** Continues whatever is left to do after a background result came in. */
@@ -1079,7 +1118,7 @@ export class LiveRoomMapper {
       roomType: this.roomType(),
       summary: this.isTargetScan
         ? this.targetSummary()
-        : `实时采集 ${this.acceptedFrames} 帧、融合 ${pointCloud.count.toLocaleString()} 个体素点云，识别出 ${this.objects.length} 件家具和物品。`,
+        : `实时采集 ${this.acceptedFrames} 帧，拟合 ${this.objects.length} 件物体。`,
       pipelineMode: this.pipelineLabel(),
       vlmError: this.cloudUsedUp
         ? `${this.lastError}。${modelStatus('detector').state === 'ready' ? '其余画面由手机本机识别，准确度较低' : '其余画面没有识别'}`
@@ -1197,6 +1236,7 @@ export class LiveRoomMapper {
       targetFrame: this.targetFrame(),
       fps: Number(this.fps.toFixed(1)),
       depthEngine: this.depthEngine(),
+      detector: !this.useCloud && this.usesModels ? modelStatus('detector') : undefined,
       depthModel: this.usesModels ? modelStatus('depth') : { state: 'idle', progress: 0 },
       viewCount: this.views.length,
       pendingViews: this.views.filter((v) => v.state === 'waiting' || v.state === 'running').length,

@@ -17,10 +17,11 @@ type Props = {
   scan: RoomScanResult;
   target: FittedObject3D | null;
   onClose: () => void;
+  onProfile: () => void;
   onComplete: (scan: RoomScanResult) => void;
 };
 
-export default function HullModal({ scan, target, onClose, onComplete }: Props) {
+export default function HullModal({ scan, target, onClose, onComplete, onProfile }: Props) {
   const [shots, setShots] = useState<(Shot | null)[]>(() => headings.map(() => null));
   const [edit, setEdit] = useState<number | null>(null);
   const [title, setTitle] = useState('我的物体');
@@ -264,6 +265,9 @@ export default function HullModal({ scan, target, onClose, onComplete }: Props) 
           </>
         ) : (
           <>
+            {!target&&!count&&<button className="take-profile" disabled={busy} onClick={onProfile}>
+              <strong>实时取形</strong><span>相机直接生成旋转体或拉伸体 →</span>
+            </button>}
             <p>
               用纯色背景，镜头正对物体中部，保持直立并拍全。正面、右侧必填，建议补拍四个斜角。顶部照片的下边朝向正面。
             </p>

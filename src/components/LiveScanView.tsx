@@ -1,3 +1,6 @@
+import {CadViewport} from './CadViewport';
+import {ProfileStudio} from './ProfileStudio';
+import {SolidData} from './SolidData';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -70,7 +73,13 @@ function formatCompactCount(n: number): string {
   return String(n);
 }
 
-export const LiveScanView: React.FC<LiveScanViewProps> = ({
+export function LiveScanView(props:LiveScanViewProps){
+  const [profile,setProfile]=useState(false);
+  return profile?<ProfileStudio onBack={()=>setProfile(false)} onClose={props.onClose} onComplete={props.onComplete}/>:
+    <LiveCapture {...props} onProfile={()=>setProfile(true)}/>;
+}
+const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
+  onProfile,
   open,
   onClose,
   settings,
@@ -96,7 +105,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   const [cameraState, setCameraState] = useState<'starting' | 'ready' | 'error' | 'sim'>('starting');
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
-  const [layoutMode, setLayoutMode] = useState<ViewLayoutMode>('split');
+  const [layoutMode, setLayoutMode] = useState<ViewLayoutMode|'cad'>('cad');
   const [pointColorMode, setPointColorMode] = useState<PointColorMode>('rgb');
   const [modelRenderMode, setModelRenderMode] = useState<ModelRenderMode>('realistic');
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null);
@@ -350,6 +359,8 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
     return () => stopIngestionLoop();
   }, [open, isScanning, cameraState, stopIngestionLoop]);
 
+  const latestId=liveScan?.objects.reduce((prev,o)=>!prev||o.frameFirstSeen>prev.frameFirstSeen?o:prev,liveScan.objects[0])?.id;
+  const activeItem=liveScan?.objects.find(o=>o.id===selectedObjectId)??liveScan?.objects.find(o=>o.id===latestId)??null;
   if (!open) return null;
 
   const handleToggleScan = async () => {
@@ -406,7 +417,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
       const result = await mapper.finish(`${isTargetScan ? '室外物体' : '实时扫描房间'} ${timeTag}`, setFinishing, skip.signal);
       // Closed in the meantime
       if (mapperRef.current !== mapper) return;
-      onComplete(result);
+      onComplete(cameraState==='sim'?{...result,isDemo:true,title:'模拟扫描 · '+timeTag}:result);
       onClose();
     } finally {
       setFinishing(null);
@@ -453,10 +464,11 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   })();
 
   const cameraHint = (() => {
+    if(activeItem?.rawLabel==='geometry' && activeItem.surface)return '尺寸未标定 · 可在单件取形输入实测高度';
     if(walking)return cameraState==='sim'?'模拟画面仅旋转，请切换原地环拍':stats.trackingHint||'保持朝向，缓慢侧移 · 相对尺度';
-    if (cameraState === 'sim') return '模拟演示流运行中 · 正在实时生成 3D 点云与房间模型';
+    if (cameraState === 'sim') return '模拟画面 · 仅用于体验识别与实体拟合';
     if (isTargetScan) {
-      if (stats.depthModel.state !== 'ready' && stats.objectCount === 0) return '正在准备深度模型，点云马上出来，先对准目标';
+      if (stats.depthModel.state !== 'ready' && stats.objectCount === 0) return '正在准备深度模型，请对准完整目标';
       if (stats.targetFrame === 'missing') {
         return stats.objectCount > 0 ? '没认出是什么，先按画面中央的东西建模，继续绕着走' : '没找到目标，请把它放在画面中央，脚下地面也拍到';
       }
@@ -479,6 +491,9 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
   const modelModeLabel =
     modelRenderMode === 'realistic' ? '实景材质' : modelRenderMode === 'hybrid' ? '虚实融合' : '建筑白模';
 
+  const engineStatus=stats.detector?.state==='loading'?'本地识别加载中 '+Math.round(stats.detector.progress)+'%':
+    stats.detector?.state==='failed'?'模型未加载 · 几何推测':
+    settings.vlm.enabled?vlmBadge.text:settings.mode==='dfm_fast'?'本机几何推测':'本机识别';
   return (
     <div className="live-studio-overlay">
       {/* TOP COMPACT HUD BAR */}
@@ -494,33 +509,19 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
         </div>
 
         <div className="live-stats-strip">
-          <span className="stat-pill">{stats.frameCount} 帧</span>
-          <span className="stat-pill">{formatCompactCount(stats.pointCount)} 点</span>
-          <span className="stat-pill">{stats.objectCount} 物体</span>
-          {!walking && <span className="stat-pill">覆盖 {Math.round(stats.coveragePct)}%</span>}
-          <span
-            className={`stat-pill depth-pill ${stats.depthEngine === 'ai_depth' ? 'is-ai' : ''}`}
-            title="当前深度估计引擎"
-          >
-            {depthEngineLabel}
-          </span>
-          <span
-            className={`stat-pill vlm-pill ${vlmBadge.cls}`}
-            title={stats.vlmLastError || '内置云端视觉识别状态'}
-          >
-            <Cloud size={11} />
-            <span>{vlmBadge.text}</span>
-          </span>
+          <span>{stats.frameCount} 帧</span><span>{stats.objectCount} 件</span>
+          <span title={stats.vlmLastError||depthEngineLabel}>{engineStatus}</span>
+          {!walking&&<span>覆盖 {Math.round(stats.coveragePct)}%</span>}
         </div>
-
         <div className="live-view-toggle">
+          <button className={layoutMode==='cad'?'active':''} onClick={()=>setLayoutMode('cad')}>CAD 实体</button>
           <button
             className={layoutMode === 'split' ? 'active' : ''}
             onClick={() => setLayoutMode('split')}
             title="双 3D 视图"
           >
             <Columns2 size={13} />
-            <span>双3D</span>
+            <span>对照</span>
           </button>
           <button
             className={layoutMode === 'pointcloud' ? 'active' : ''}
@@ -541,16 +542,12 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
         </div>
       </header>
 
-      {/* MAIN SPLIT WORKSPACE */}
-      <div className="live-split-body">
-        {/* CAMERA + 2D VLM OVERLAY PANE */}
-        <section className="live-camera-pane">
           <div className="live-target-switch" role="group" aria-label="扫描对象">
             {(
               [
                 ['room', '原地环拍'],
                 ['walk', '移动跟踪'],
-                ['object', '室外物体'],
+                ['object', '室外物体'],['profile','单件取形'],
               ] as const
             ).map(([target, label]) => (
               <button
@@ -560,6 +557,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
                 onClick={() => {
                   if(activeMode===target)return;
                   if(stats.frameCount && !window.confirm('切换模式会清空本次尚未保存的扫描，继续吗？'))return;
+                  if(target==='profile'){onProfile();return}
                   onUpdateSettings({...settings,liveTarget:target==='object'?'object':'room',scanMotion:target==='walk'?'walk':'pan360'});
                 }}
               >
@@ -567,6 +565,10 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
               </button>
             ))}
           </div>
+      {/* MAIN SPLIT WORKSPACE */}
+      <div className="live-split-body">
+        {/* CAMERA + 2D VLM OVERLAY PANE */}
+        <section className="live-camera-pane">
           {/* Sized like the camera picture, so boxes given in picture coordinates line up */}
           <div className="live-picture" style={{ '--picture-aspect': frameAspect } as React.CSSProperties}>
           {cameraState === 'sim' ? (
@@ -593,8 +595,11 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
                 const labelInside = topPct < 9;
 
                 return (
-                  <div
-                    key={`${item.name}-${idx}`}
+                  <button
+                    type="button" key={`${item.name}-${idx}`}
+                    disabled={!item.objectId||!liveScan?.objects.some(o=>o.id===item.objectId)}
+                    onClick={()=>{setSelectedObjectId(item.objectId??null);setLayoutMode('cad')}}
+                    aria-label={'定位'+item.name}
                     className="live-det-box"
                     style={{
                       left: `${leftPct}%`,
@@ -604,9 +609,9 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
                     }}
                   >
                     <span className={`live-det-label ${labelInside ? 'inside' : ''}`}>
-                      {item.name}
+                      {item.name}{item.confidence!==undefined?' '+Math.round(item.confidence*100)+'%':''}
                     </span>
-                  </div>
+                  </button>
                 );
               })}
               </div>
@@ -675,7 +680,19 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
 
         {/* LIVE 3D DUAL VIEWPORT PANE */}
         <section className="live-3d-pane">
-          {liveScan && (
+          {liveScan&&layoutMode==='cad'&&<>
+            {stats.frameCount===0&&!activeItem?<div className="cad-empty">
+              <strong>{isTargetScan?'对准目标':'等待画面'}</strong>
+              <span>{walking?'侧移手机，保持画面重叠':'识别到物体后会显示尺寸与位置'}</span>
+              <button onClick={()=>{if(!stats.frameCount||window.confirm('切换到取形会清空当前扫描，继续吗？'))onProfile()}}>试用单件实时取形</button></div>:
+            <CadViewport scan={liveScan} selected={activeItem} onSelect={setSelectedObjectId} live/>}
+            {liveScan.objects.length>0&&<div className="live-parts">
+              <button aria-pressed={!selectedObjectId} onClick={()=>setSelectedObjectId(null)}>跟随最新</button>
+              {liveScan.objects.map(o=><button key={o.id} aria-pressed={o.id===selectedObjectId} onClick={()=>setSelectedObjectId(o.id)}>{o.name}</button>)}
+            </div>}
+            {stats.frameCount>0&&<SolidData live item={activeItem} scan={liveScan}/>}
+          </>}
+          {liveScan && layoutMode!=='cad' && (
             <DualViewport3D
               scan={liveScan}
               layoutMode={layoutMode}
@@ -691,7 +708,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
             />
           )}
 
-          <div className="live-floating-toggles">
+          {layoutMode!=='cad'&&<div className="live-floating-toggles">
             <button
               className="live-color-toggle"
               onClick={() => setModelRenderMode(nextModelMode())}
@@ -708,9 +725,9 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
               <Palette size={13} />
               <span>{pointColorMode === 'height' ? '高度彩虹' : '真实色彩'}</span>
             </button>
-          </div>
+          </div>}
 
-          {stats.frameCount === 0 && (
+          {layoutMode!=='cad'&&stats.frameCount === 0 && (
             <div className="live-empty-banner">
               {isTargetScan
                 ? '对准一个物体或建筑，绕着它走，这里会显示它的模型和尺寸'
@@ -738,13 +755,13 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
       <footer className="live-action-bar">
         <button
           className={`live-ctrl-btn ${isScanning ? 'is-active' : ''}`}
-          onClick={handleToggleScan}
+          disabled={cameraState==='starting'||!!finishing} onClick={handleToggleScan}
         >
           {isScanning ? <Pause size={16} /> : <Play size={16} />}
-          <span>{isScanning ? '暂停' : '开始实时建图'}</span>
+          <span>{isScanning ? '暂停' : '继续'}</span>
         </button>
 
-        <button className="live-ctrl-btn" onClick={handleReset} title="清空当前扫描重新开始">
+        <button className="live-ctrl-btn" disabled={!!finishing} onClick={()=>{if(!stats.frameCount||window.confirm('清空本次扫描，重新开始？'))handleReset()}} title="清空当前扫描重新开始" >
           <RotateCcw size={15} />
           <span>重置</span>
         </button>
@@ -752,7 +769,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
         {cameraState !== 'ready' && cameraState !== 'sim' && (
           <button className="live-ctrl-btn" onClick={handleStartSim} title="无摄像头时用模拟画面测试">
             <Radio size={15} />
-            <span>模拟演示</span>
+            <span>演示</span>
           </button>
         )}
 
@@ -762,7 +779,7 @@ export const LiveScanView: React.FC<LiveScanViewProps> = ({
           onClick={handleFinishAndSave}
         >
           <CheckCircle2 size={16} />
-          <span>完成并保存</span>
+          <span>{cameraState==='sim'?'查看模拟结果':'完成并保存'}</span>
         </button>
       </footer>
     </div>

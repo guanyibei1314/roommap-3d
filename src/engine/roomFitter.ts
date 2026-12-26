@@ -435,7 +435,10 @@ export function resizeScan<T extends ResizableScan>(
     size.height ?? old.height
   );
   const isObject = old.kind === 'object';
-  if (isObject) Object.assign(structure, { kind: 'object', walls: [], depthObserved: true });
+  if (isObject) Object.assign(structure, {
+    kind:'object',walls:[],depthObserved:old.depthObserved,
+    width:size.width??old.width,depth:size.depth??old.depth,height:size.height??old.height
+  });
   structure.sizeSource = sizeSource;
   structure.heightMeasured = size.height !== undefined || old.heightMeasured;
   const sx = structure.width / old.width;
@@ -453,7 +456,7 @@ export function resizeScan<T extends ResizableScan>(
     position: [o.position[0] * sx, o.manualPoint ? o.position[1]*sy : o.position[1], o.position[2] * sz] as [number, number, number],
     // The size of a room says nothing about its furniture, but here it is the thing itself
     size: (isObject
-      ? [o.size[0] * sx, o.size[1] * sy, o.size[2] * sz].map((v) => Number(v.toFixed(2)))
+      ? [o.size[0] * sx, o.size[1] * sy, o.size[2] * sz].map((v) => Number(v.toFixed(6)))
       : [...o.size]) as [number, number, number],
     // A scalar range alone has no bearing. Never apply a geometric mean of unrelated axes.
     distanceM: rescaleDistance(o,scan.trajectory,sx,sz),

@@ -500,8 +500,10 @@ export function detectForegroundClustersFromDepth(
   frameIdx: number
 ): Detection2D[] {
   let meanD = 0;
-  for (let i = 0; i < depth.length; i++) meanD += depth[i];
-  meanD /= Math.max(1, depth.length);
+  let valid=0;
+  for (const sample of depth) if(sample>0 && Number.isFinite(sample)){meanD+=sample;valid++;}
+  if(valid<depth.length*.15)return [];
+  meanD /= valid;
 
   const results: Detection2D[] = [];
   for (let col = 0; col < 3; col++) {
@@ -519,7 +521,7 @@ export function detectForegroundClustersFromDepth(
     for (let y = y0; y < y1; y++) {
       for (let x = x0; x < x1; x++) {
         total++;
-        if (depth[y * w + x] < meanD * 0.86) {
+        if (depth[y * w + x] > 0 && depth[y * w + x] < meanD * 0.86) {
           nearCount++;
           if (x < minX) minX = x;
           if (x > maxX) maxX = x;

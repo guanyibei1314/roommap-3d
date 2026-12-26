@@ -124,6 +124,8 @@ export interface RoomStructure {
 export type ObjectPlacement = 'against_wall' | 'corner' | 'center' | 'on_surface' | 'on_wall';
 
 export interface FittedObject3D {
+  observations?: number;
+  edited?: boolean;
   manualPoint?:boolean; // User-selected contact point, no inferred dimensions
   surface?: Surface; // normalized object coordinates, bottom centre at the origin
   id: string;
@@ -202,6 +204,8 @@ export interface PipelineProgress {
 }
 
 export interface LiveVlmOverlayItem {
+  objectId?:string;
+  confidence?:number;
   name: string;
   category: ObjectCategory;
   x: number; // 0..1 left
@@ -212,6 +216,7 @@ export interface LiveVlmOverlayItem {
 }
 
 export interface LiveMapperStats {
+  detector?: {state:"idle"|"loading"|"ready"|"failed";progress:number};
   trackingHint?:string;
   frameCount: number;
   pointCount: number;
