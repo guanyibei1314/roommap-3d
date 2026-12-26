@@ -23,6 +23,7 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.webp': 'image/webp',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.ico': 'image/x-icon',
@@ -171,7 +172,14 @@ def wait_render(page, ms=1000):
     page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
 
 def extract_main_metrics(page):
-    return page.evaluate("""() => {
+    page.locator(".panel-tabs button",has_text="参数").click()
+    meta = page.locator(".summary-card").evaluate_all("""cards=>({
+        dims: Array.from(cards[0]?.querySelectorAll('.meta-line span')||[],s=>s.textContent.trim()),
+        summary: cards[0]?.querySelector('.summary-text')?.textContent.trim(),
+        pipeline: cards[0]?.querySelector('.pipeline-tag')?.textContent.trim()
+    })""")
+    page.locator(".panel-tabs button",has_text="模型").click()
+    report = page.evaluate("""() => {
         const pcBadge = document.querySelector('.pane-badge.dark')?.textContent?.trim() || '';
         const wmBadge = document.querySelector('.pane-badge.light')?.textContent?.trim() || '';
         const metaSpans = Array.from(document.querySelectorAll('.summary-card .meta-line span')).map(s => s.textContent?.trim());
@@ -202,13 +210,18 @@ def extract_main_metrics(page):
         };
     }""")
 
+    page.locator(".panel-tabs button",has_text="参数").click()
+    dims = meta["dims"] + ["", ""]
+    report.update(roomDims=dims[0],roomArea=dims[1],summary=meta.get("summary",""),pipelineTag=meta.get("pipeline",""))
+    return report
+
 def check_mobile_layout(page):
     return page.evaluate("""() => {
         const vw = window.innerWidth;
         const vh = window.innerHeight;
         const overflowX = document.documentElement.scrollWidth - vw;
         const issues = [];
-        const checkSelectors = ['.top-bar', '.bottom-dock', '.cam-preset-bar', '.live-hud-bar', '.live-action-bar', '.live-camera-pane', '.live-3d-pane'];
+        const checkSelectors = ['.top-bar', '.bottom-dock', '.panel-tabs', '.layout-switcher', '.cam-preset-bar', '.live-hud-bar', '.live-action-bar', '.live-camera-pane', '.live-3d-pane'];
         for (const sel of checkSelectors) {
             const el = document.querySelector(sel);
             if (!el) continue;
@@ -228,13 +241,16 @@ def save_shot(page, filename):
     return p
 
 with sync_playwright() as p:
-    browser = p.chromium.launch(headless=True, args=LAUNCH_ARGS)
+    browser = p.chromium.launch(headless=True, executable_path=os.getenv('CHROMIUM_BIN'), args=LAUNCH_ARGS)
 
     if any(k in run_parts for k in ("demo", "live", "batch")):
         ctx_desk = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
         page = ctx_desk.new_page()
         attach_listeners(page, "desktop")
         page.goto(BASE_URL, wait_until="networkidle")
+        page.locator(".open-studio").click()
+        page.locator(".cad-webgl").wait_for()
+        page.locator(".layout-switcher button", has_text="对照").click()
         wait_render(page, 1600)
 
         if "demo" in run_parts:
@@ -248,7 +264,7 @@ with sync_playwright() as p:
             wait_render(page, 800)
             save_shot(page, "02-demo-desktop-pointcloud.png")
 
-            page.locator(".layout-switcher button", has_text="模型").click()
+            page.locator(".layout-switcher button:nth-child(2)").click()
             wait_render(page, 800)
             save_shot(page, "03-demo-desktop-whitemodel-iso.png")
 
@@ -261,8 +277,9 @@ with sync_playwright() as p:
             save_shot(page, "05-demo-desktop-whitemodel-interior.png")
 
             page.locator('[data-camera-preset="iso"]').click()
-            page.locator(".layout-switcher button", has_text="双视图").click()
+            page.locator(".layout-switcher button", has_text="对照").click()
             wait_render(page, 600)
+            page.locator(".panel-tabs button",has_text="模型").click()
             first_obj = page.locator(".object-list .obj-item").first
             if first_obj.count() > 0:
                 first_obj.click()
@@ -290,7 +307,7 @@ with sync_playwright() as p:
                 elapsed = time.time() - t_start
                 hud = page.evaluate("""() => {
                     const compass = document.querySelector('.live-compass-badge')?.textContent || '';
-                    const pills = Array.from(document.querySelectorAll('.live-stats-strip .stat-pill')).map(s => s.textContent?.trim());
+                    const pills = Array.from(document.querySelectorAll('.live-stats-strip span')).map(s => s.textContent?.trim());
                     const vlmText = document.querySelector('.vlm-pill')?.textContent?.trim() || '';
                     const mYaw = compass.match(/朝向\\s*(-?\\d+)°/);
                     const yawDeg = mYaw ? ((parseInt(mYaw[1], 10) % 360) + 360) % 360 : -1;
@@ -329,7 +346,7 @@ with sync_playwright() as p:
 
             for _ in range(16):
                 live_stats = page.evaluate("""() => {
-                    const pills = Array.from(document.querySelectorAll('.live-stats-strip .stat-pill')).map(s => s.textContent?.trim());
+                    const pills = Array.from(document.querySelectorAll('.live-stats-strip span')).map(s => s.textContent?.trim());
                     const vlmText = document.querySelector('.vlm-pill')?.textContent?.trim() || '';
                     const overlays = Array.from(document.querySelectorAll('.live-det-label')).map(s => s.textContent?.trim());
                     return { pills, vlmText, overlays };
@@ -339,7 +356,7 @@ with sync_playwright() as p:
                 page.wait_for_timeout(500)
 
             live_stats = page.evaluate("""() => {
-                const pills = Array.from(document.querySelectorAll('.live-stats-strip .stat-pill')).map(s => s.textContent?.trim());
+                const pills = Array.from(document.querySelectorAll('.live-stats-strip span')).map(s => s.textContent?.trim());
                 const vlmText = document.querySelector('.vlm-pill')?.textContent?.trim() || '';
                 const overlays = Array.from(document.querySelectorAll('.live-det-label')).map(s => s.textContent?.trim());
                 return { pills, vlmText, overlays };
@@ -347,9 +364,10 @@ with sync_playwright() as p:
             print("[LIVE PRE-SAVE STATS]", json.dumps(live_stats, ensure_ascii=False), flush=True)
             save_shot(page, "11-live-desktop-presave.png")
 
-            page.locator("button.live-finish-btn", has_text="完成并保存").click()
+            page.locator("button.live-finish-btn").click()
             wait_render(page, 1600)
 
+            page.locator('.layout-switcher button', has_text='对照').click()
             m_live_final = extract_main_metrics(page)
             report["tests"]["test2_live_desktop"] = {
                 "pre_save_stats": live_stats,
@@ -358,7 +376,7 @@ with sync_playwright() as p:
             }
             print("[METRICS live-desktop-final]", json.dumps(m_live_final, ensure_ascii=False), flush=True)
 
-            page.locator(".layout-switcher button", has_text="双视图").click()
+            page.locator(".layout-switcher button", has_text="对照").click()
             page.locator('[data-camera-preset="iso"]').click()
             wait_render(page, 800)
             save_shot(page, "12-live-desktop-final-dual.png")
@@ -367,7 +385,7 @@ with sync_playwright() as p:
             wait_render(page, 800)
             save_shot(page, "13-live-desktop-final-pointcloud.png")
 
-            page.locator(".layout-switcher button", has_text="模型").click()
+            page.locator(".layout-switcher button:nth-child(2)").click()
             page.locator('[data-camera-preset="iso"]').click()
             wait_render(page, 800)
             save_shot(page, "14-live-desktop-final-whitemodel-iso.png")
@@ -404,17 +422,18 @@ with sync_playwright() as p:
                             fh.write(base64.b64decode(data_url.split(",", 1)[1]))
                         captured_batch_files.append(fpath)
                 page.locator(".live-hud-left button[aria-label='返回']").click()
+                page.locator(".confirm-glass button.danger").click()
                 wait_render(page, 600)
                 print(f"[BATCH] Captured {len(captured_batch_files)} crisp 360° frames.", flush=True)
 
-            page.locator("button.upload-cta", has_text="视频/拍照").click()
+            page.locator("button.upload-cta").click()
             wait_render(page, 600)
             # Use 极速轻量 for fast reliable batch test (and log whether AI batch was skipped/tested)
             fast_btn = page.locator(".seg-control button", has_text="极速轻量")
             if fast_btn.count() > 0:
                 fast_btn.click()
                 wait_render(page, 300)
-            page.locator(".tab-bar button", has_text="多张照片拼建").click()
+            page.locator(".tab-bar button", has_text="多张照片").click()
             wait_render(page, 400)
 
             file_input = page.locator('.upload-panel input[type="file"][multiple]')
@@ -453,7 +472,7 @@ with sync_playwright() as p:
             print("[METRICS batch-desktop-final]", json.dumps(m_batch, ensure_ascii=False), flush=True)
 
             if page.locator(".scan-modal").count() == 0:
-                page.locator(".layout-switcher button", has_text="双视图").click()
+                page.locator(".layout-switcher button", has_text="对照").click()
                 page.locator('[data-camera-preset="iso"]').click()
                 wait_render(page, 800)
                 save_shot(page, "18-batch-desktop-dual.png")
@@ -462,7 +481,7 @@ with sync_playwright() as p:
                 wait_render(page, 800)
                 save_shot(page, "19-batch-desktop-pointcloud.png")
 
-                page.locator(".layout-switcher button", has_text="模型").click()
+                page.locator(".layout-switcher button:nth-child(2)").click()
                 page.locator('[data-camera-preset="iso"]').click()
                 wait_render(page, 800)
                 save_shot(page, "20-batch-desktop-whitemodel-iso.png")
@@ -484,6 +503,9 @@ with sync_playwright() as p:
         mpage = ctx_mob.new_page()
         attach_listeners(mpage, "mobile-390x844")
         mpage.goto(BASE_URL, wait_until="networkidle")
+        mpage.locator(".open-studio").click()
+        mpage.locator(".cad-webgl").wait_for()
+        mpage.locator(".layout-switcher button", has_text="对照").click()
         wait_render(mpage, 1600)
 
         mob_demo_layout = check_mobile_layout(mpage)
@@ -495,7 +517,7 @@ with sync_playwright() as p:
         wait_render(mpage, 800)
         save_shot(mpage, "08-demo-mobile-pointcloud.png")
 
-        mpage.locator(".layout-switcher button", has_text="模型").click()
+        mpage.locator(".layout-switcher button:nth-child(2)").click()
         mpage.locator('[data-camera-preset="top"]').click()
         wait_render(mpage, 800)
         save_shot(mpage, "09-demo-mobile-whitemodel-top.png")
@@ -511,7 +533,7 @@ with sync_playwright() as p:
 
         mob_live_layout = check_mobile_layout(mpage)
         mob_live_stats = mpage.evaluate("""() => {
-            const pills = Array.from(document.querySelectorAll('.live-stats-strip .stat-pill')).map(s => s.textContent?.trim());
+            const pills = Array.from(document.querySelectorAll('.live-stats-strip span')).map(s => s.textContent?.trim());
             const camRect = document.querySelector('.live-camera-pane')?.getBoundingClientRect();
             const pane3dRect = document.querySelector('.live-3d-pane')?.getBoundingClientRect();
             return {
@@ -522,9 +544,9 @@ with sync_playwright() as p:
         }""")
         save_shot(mpage, "16-live-mobile-midscan.png")
 
-        mpage.locator("button.live-finish-btn", has_text="完成并保存").click()
+        mpage.locator("button.live-finish-btn").click()
         wait_render(mpage, 1500)
-        mpage.locator(".layout-switcher button", has_text="双视图").click()
+        mpage.locator(".layout-switcher button", has_text="对照").click()
         mpage.locator('[data-camera-preset="iso"]').click()
         wait_render(mpage, 800)
         save_shot(mpage, "17-live-mobile-final-dual.png")

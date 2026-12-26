@@ -54,7 +54,11 @@ export const ScanModal: React.FC<ScanModalProps> = ({
   const [gyroBeta, setGyroBeta] = useState<number | null>(null);
 
   // Cleanup camera stream when modal closes or tab switches
+  const pendingCamera = useRef(0);
+  const [requesting,setRequesting]=useState(false);
   const stopCamera = () => {
+    ++pendingCamera.current;
+    setRequesting(false);
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -85,10 +89,12 @@ export const ScanModal: React.FC<ScanModalProps> = ({
   if (!open) return null;
 
   const startCamera = async () => {
+    const ticket = ++pendingCamera.current;
+    setRequesting(true);
     setError(null);
     try {
       // Request iOS orientation permission if present (Android Honor 200 Pro grants directly)
-      const doe = DeviceOrientationEvent as unknown as { requestPermission?: () => Promise<string> };
+      const doe = window.DeviceOrientationEvent as unknown as { requestPermission?: () => Promise<string> };
       if (typeof doe?.requestPermission === 'function') {
         try {
           await doe.requestPermission();
@@ -96,6 +102,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
           // ignore orientation permission denial
         }
       }
+      if(ticket !== pendingCamera.current)return;
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
@@ -104,15 +111,22 @@ export const ScanModal: React.FC<ScanModalProps> = ({
         },
         audio: false,
       });
+      if(ticket!==pendingCamera.current){
+        stream.getTracks().forEach(t=>t.stop());
+        return;
+      }
+      setRequesting(false);
       streamRef.current = stream;
       setCameraActive(true);
       setTimeout(() => {
-        if (videoRef.current) {
+        if (videoRef.current && streamRef.current===stream) {
           videoRef.current.srcObject = stream;
           videoRef.current.play().catch(() => {});
         }
       }, 60);
     } catch (e) {
+      if(ticket!==pendingCamera.current)return;
+      setRequesting(false);
       setError(
         e instanceof Error
           ? `无法打开手机摄像头（${e.message}）。请确认通过 HTTPS 打开网页，或直接使用「上传扫房视频」模式。`
@@ -249,11 +263,11 @@ export const ScanModal: React.FC<ScanModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={() => !processing && onClose()}>
-      <div className="modal-card scan-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" aria-label="视频或拍照建图" className="modal-card scan-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div>
             <h2>视频 / 拍照建图</h2>
-            <p className="modal-sub">单目手机即可建图 · 无需激光雷达 · 支持荣耀 200 Pro 等主流手机</p>
+            <p className="modal-sub">导入相册素材或使用后置相机拍摄。</p>
           </div>
           {!processing && (
             <button className="icon-btn" onClick={onClose} aria-label="关闭">
@@ -381,13 +395,13 @@ export const ScanModal: React.FC<ScanModalProps> = ({
             <p className="modal-sub">{settings.vlm.enabled&&(settings.vlm.provider==='builtin'||settings.vlm.apiKey.trim())?'已开启云端识别，选中画面会发送至识别服务。':'仅在本机分析画面，可在设置中开启云端识别。'}</p>
             <div className="tab-bar">
               <button className={tab === 'video' ? 'active' : ''} onClick={() => setTab('video')}>
-                <Film size={15} /> 上传扫房视频
+                <Film size={15} /> 导入视频
               </button>
               <button className={tab === 'camera' ? 'active' : ''} onClick={() => setTab('camera')}>
-                <Camera size={15} /> 现场相机引导拍
+                <Camera size={15} /> 引导拍摄
               </button>
               <button className={tab === 'photos' ? 'active' : ''} onClick={() => setTab('photos')}>
-                <Images size={15} /> 多张照片拼建
+                <Images size={15} /> 多张照片
               </button>
             </div>
 
@@ -395,8 +409,8 @@ export const ScanModal: React.FC<ScanModalProps> = ({
               <div className="upload-panel">
                 <label className="dropzone">
                   <Upload size={28} />
-                  <strong>选择手机录制的扫房视频（推荐）</strong>
-                  <span>支持 MP4 / MOV / WebM · 建议 10~25 秒，1× 主摄横屏或竖屏慢速环拍</span>
+                  <strong>选择扫房视频</strong>
+                  <span>MP4 / MOV / WebM · 建议使用 1× 主摄</span>
                   <input
                     type="file"
                     accept="video/*"
@@ -405,10 +419,10 @@ export const ScanModal: React.FC<ScanModalProps> = ({
                   />
                 </label>
                 <div className="tips-box">
-                  <strong>荣耀 200 Pro 最佳扫房技巧：</strong>
+                  <strong>拍摄建议</strong>
                   <ul>
-                    <li>竖屏站在房间中央缓慢转一整圈（约 15 秒），画面里同时带到地板和天花板，尺寸才测得准；</li>
-                    <li>不要开超广角畸变，用默认的 1× 主摄画质最稳；</li>
+                    <li>{settings.scanMotion==='walk'?'先侧移再向前走，保持相邻画面重叠，避免只转动手机。':'站在房间中央缓慢转一整圈，让地板和天花板同时入镜。'}</li>
+                    <li>尽量使用 1× 主摄，减少超广角畸变。</li>
                     <li>打开房间灯光，避免对着纯白空墙快速甩动镜头。</li>
                   </ul>
                 </div>
@@ -421,8 +435,8 @@ export const ScanModal: React.FC<ScanModalProps> = ({
                   <div className="camera-init">
                     <Compass size={32} />
                     <p>打开后置摄像头 + 手机陀螺仪，竖屏按顺时针方向每转动约 30° 点击一次快门（共拍 8~12 张），自动记录真实空间角度。</p>
-                    <button className="btn-primary" onClick={startCamera}>
-                      <Camera size={16} /> 启动后置摄像头
+                    <button className="btn-primary" disabled={requesting} onClick={startCamera}>
+                      <Camera size={16} /> {requesting?'正在请求相机…':'启动后置摄像头'}
                     </button>
                   </div>
                 ) : (

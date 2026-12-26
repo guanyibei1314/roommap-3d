@@ -1,3 +1,4 @@
+import {ask} from '../experience';
 import {CadViewport} from './CadViewport';
 import {ProfileStudio} from './ProfileStudio';
 import {SolidData} from './SolidData';
@@ -115,7 +116,9 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
   const [frameAspect, setFrameAspect] = useState(3 / 4);
   const [finishing, setFinishing] = useState<{ done: number; total: number } | null>(null);
 
+  const cameraRequest = useRef(0);
   const stopCameraStream = useCallback(() => {
+    ++cameraRequest.current;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -146,6 +149,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
 
   const startCamera = useCallback(async () => {
     stopCameraStream();
+    const ticket = cameraRequest.current;
     setCameraState('starting');
     setCameraError(null);
 
@@ -167,7 +171,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
         audio: false,
       });
 
-      if (!mountedRef.current) {
+      if (!mountedRef.current || ticket !== cameraRequest.current) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -178,13 +182,13 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
 
       requestAnimationFrame(() => {
         const video = videoRef.current;
-        if (video && streamRef.current) {
+        if (video && streamRef.current === stream) {
           video.srcObject = streamRef.current;
           video.play().catch(() => {});
         }
       });
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || ticket !== cameraRequest.current) return;
       const reason =
         err instanceof Error && err.message
           ? err.message
@@ -424,7 +428,18 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
     }
   };
 
-  const handleClose = () => {
+  const discard = async (title:string,action:string,resume=false)=>{
+    if(!stats.frameCount)return true;
+    const mapper=mapperRef.current;
+    stopIngestionLoop();
+    setIsScanning(false);
+    const ok=await ask({title,note:'本次未保存的扫描将被清空。',action,danger:true});
+    if(!mountedRef.current||mapperRef.current!==mapper)return false;
+    if(!ok || resume)setIsScanning(isScanning);
+    return !!ok;
+  };
+  const handleClose = async () => {
+    if(finishing||!await discard('退出实时建图？','退出'))return;
     stopIngestionLoop();
     stopCameraStream();
     setIsScanning(false);
@@ -502,7 +517,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
           <button className="icon-btn" onClick={handleClose} aria-label="返回" title="关闭实时建图">
             <X size={18} />
           </button>
-          <div className={`live-status-pill ${isScanning ? 'recording' : 'paused'}`}>
+          <div key={isScanning?"record":"pause"} className={`live-status-pill ${isScanning ? 'recording' : 'paused'}`}>
             <span className="live-dot" />
             <span>{isScanning ? (cameraState === 'sim' ? '模拟建图' : '实时建图') : '已暂停'}</span>
           </div>
@@ -554,9 +569,8 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
                 key={target}
                 className={activeMode === target ? 'active' : ''}
                 disabled={finishing !== null}
-                onClick={() => {
-                  if(activeMode===target)return;
-                  if(stats.frameCount && !window.confirm('切换模式会清空本次尚未保存的扫描，继续吗？'))return;
+                onClick={async () => {
+                  if(activeMode===target||!await discard('切换至'+label+'？','切换'))return;
                   if(target==='profile'){onProfile();return}
                   onUpdateSettings({...settings,liveTarget:target==='object'?'object':'room',scanMotion:target==='walk'?'walk':'pan360'});
                 }}
@@ -665,9 +679,8 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
                 {onSwitchToUpload && (
                   <button
                     className="btn-ghost"
-                    onClick={() => {
-                      handleClose();
-                      onSwitchToUpload();
+                    onClick={async () => {
+                      if(await discard('切换到素材导入？','切换'))onSwitchToUpload();
                     }}
                   >
                     <Upload size={14} /> 上传视频/照片
@@ -684,7 +697,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
             {stats.frameCount===0&&!activeItem?<div className="cad-empty">
               <strong>{isTargetScan?'对准目标':'等待画面'}</strong>
               <span>{walking?'侧移手机，保持画面重叠':'识别到物体后会显示尺寸与位置'}</span>
-              <button onClick={()=>{if(!stats.frameCount||window.confirm('切换到取形会清空当前扫描，继续吗？'))onProfile()}}>试用单件实时取形</button></div>:
+              <button onClick={async()=>{if(await discard('切换到实时取形？','切换'))onProfile()}}>试用单件实时取形</button></div>:
             <CadViewport scan={liveScan} selected={activeItem} onSelect={setSelectedObjectId} live/>}
             {liveScan.objects.length>0&&<div className="live-parts">
               <button aria-pressed={!selectedObjectId} onClick={()=>setSelectedObjectId(null)}>跟随最新</button>
@@ -761,7 +774,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
           <span>{isScanning ? '暂停' : '继续'}</span>
         </button>
 
-        <button className="live-ctrl-btn" disabled={!!finishing} onClick={()=>{if(!stats.frameCount||window.confirm('清空本次扫描，重新开始？'))handleReset()}} title="清空当前扫描重新开始" >
+        <button className="live-ctrl-btn" disabled={!!finishing} onClick={async()=>{if(await discard('重新开始扫描？','重新开始',true))handleReset()}} title="清空当前扫描重新开始" >
           <RotateCcw size={15} />
           <span>重置</span>
         </button>

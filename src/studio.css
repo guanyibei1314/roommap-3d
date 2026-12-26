@@ -134,7 +134,7 @@
   padding: 6px 9px;
   color: #9ac9ff;
 }
-.studio.showing-cad .summary-card .meta-line,
+.studio .showing-cad .summary-card .meta-line,
 .showing-cad .summary-text,
 .showing-cad .pipeline-tag {
   display: none;

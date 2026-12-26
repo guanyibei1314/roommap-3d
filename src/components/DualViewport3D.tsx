@@ -1,3 +1,4 @@
+import { quiet } from '../experience';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
@@ -495,21 +496,33 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
 
     // Rendering stops shortly after the last change (walls need a moment to fold away); a slow
     // heartbeat picks up anything that changes on its own, such as label images finishing to load
-    const ACTIVE_MS = 700;
+    const ACTIVE_MS = 560;
     const HEARTBEAT_MS = 1000;
     const minFrameMs = isLive ? 30 : 0;
     let lastRenderAt = -Infinity;
+    let animId=0,idle=0,disposed=false;
+    function wake(){
+      if(disposed||document.hidden||pausedRef.current||animId)return;
+      clearTimeout(idle);
+      animId=requestAnimationFrame(animate);
+    }
     invalidateRef.current = () => {
+      wake();
       activeUntilRef.current = performance.now() + ACTIVE_MS;
     };
     invalidateRef.current();
     pcControls.addEventListener('change', invalidateRef.current);
     wmControls.addEventListener('change', invalidateRef.current);
 
-    let animId = 0;
     let lastFrameAt = performance.now();
-    const animate = () => {
-      animId = requestAnimationFrame(animate);
+    function animate(){
+      animId=0;
+      if(disposed||document.hidden||pausedRef.current)return;
+      if(!camGoalRef.current && performance.now()>activeUntilRef.current && performance.now()-lastRenderAt<HEARTBEAT_MS){
+        idle=window.setTimeout(wake,Math.max(15,HEARTBEAT_MS-(performance.now()-lastRenderAt)));
+        return;
+      }
+      wake();
       const frameSec = Math.min(0.25, (performance.now() - lastFrameAt) / 1000);
       lastFrameAt = performance.now();
       if (pausedRef.current) return;
@@ -517,7 +530,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       // Smooth preset camera glide, equally long on slow and fast phones
       const goal = camGoalRef.current;
       if (goal) {
-        const step = 1 - Math.exp(-frameSec * 9);
+        const step = quiet()?1:1 - Math.exp(-frameSec * 10);
         invalidateRef.current();
         syncingRef.current = true;
         pcCamera.position.lerp(goal.pos, step);
@@ -629,10 +642,10 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
         }
       }
 
-      if (pcEl.clientWidth > 0) pcRenderer.render(pcScene, pcCamera);
-      if (wmEl.clientWidth > 0) wmRenderer.render(wmScene, wmCamera);
+      if (pcEl && pcEl.clientWidth > 0) pcRenderer.render(pcScene, pcCamera);
+      if (wmEl && wmEl.clientWidth > 0) wmRenderer.render(wmScene, wmCamera);
     };
-    animate();
+    document.addEventListener('visibilitychange',wake);
 
     const ro = new ResizeObserver(() => {
       invalidateRef.current();
@@ -651,6 +664,8 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     ro.observe(wmEl);
 
     return () => {
+      disposed=true;clearTimeout(idle);
+      document.removeEventListener('visibilitychange',wake);
       cancelAnimationFrame(animId);
       ro.disconnect();
       pcControls.removeEventListener('start', cancelGoal);

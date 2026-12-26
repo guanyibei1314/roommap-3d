@@ -1,0 +1,417 @@
+/* Keep gestures, measurements and camera overlays out of page animation timelines. */
+.studio {
+  --spring: cubic-bezier(0.2, 0.86, 0.23, 1.16);
+  --glide: cubic-bezier(0.2, 0.76, 0.2, 1);
+}
+.mini-loader,
+.status-lane {
+  position: fixed;
+  z-index: 2000;
+  top: max(15px, env(safe-area-inset-top));
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+.status-island,
+.mini-loader {
+  background: #050c17;
+  color: white;
+  border-radius: 28px;
+  box-shadow:
+    0 5px 22px #06142d38,
+    inset 0 0 0 1px #eff7ff24;
+}
+.mini-loader {
+  margin: auto;
+  width: max-content;
+  padding: 11px 19px;
+  font-size: 13px;
+}
+.status-island {
+  max-width: 90%;
+  transition:
+    transform 0.32s var(--spring),
+    opacity 0.16s ease;
+  transform-origin: top;
+  min-width: 100px;
+}
+.status-island.rest {
+  transform: translateY(-18px) scale(0.47, 0.62);
+  opacity: 0;
+  pointer-events: none;
+}
+.status-island > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 20px;
+  min-height: 42px;
+  letter-spacing: 0.01em;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 550;
+}
+.status-island svg {
+  color: #7fbfff;
+  flex: none;
+}
+.status-island.done svg {
+  color: #5df7bd;
+}
+.status-island.error svg {
+  color: #ffa897;
+}
+.sparkle {
+  position: absolute;
+  left: 27px;
+  top: 50%;
+}
+.sparkle i {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #5dfbe2;
+  opacity: 0;
+}
+.sparkle i:nth-child(3n) {
+  background: #5a92ff;
+}
+@keyframes mist {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes prompt-up {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.975);
+  }
+}
+@keyframes unfold {
+  from {
+    opacity: 0.22;
+    transform: perspective(1050px) translateY(19px) rotateX(-8deg) scale(0.975);
+  }
+}
+@keyframes card-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.98);
+  }
+}
+@keyframes stack-in {
+  from {
+    opacity: 0;
+    transform: translate(0, 12px) scale(0.99);
+  }
+}
+@keyframes stream {
+  0% {
+    transform: translateX(-145%) skewX(-21deg);
+  }
+  100% {
+    transform: translateX(310%) skewX(-21deg);
+  }
+}
+@keyframes spark {
+  0% {
+    opacity: 0;
+    transform: scale(0.25);
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--dx), var(--dy)) scale(0.25);
+    opacity: 0;
+  }
+}
+@keyframes pill-open {
+  from {
+    opacity: 0.4;
+    transform: scale(0.72, 0.93);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.05, 1);
+  }
+}
+@keyframes select-pop {
+  0% {
+    transform: scale(0.81);
+  }
+  65% {
+    transform: scale(1.09);
+  }
+}
+@keyframes voice {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 #ff50793d;
+  }
+  70% {
+    box-shadow: 0 0 0 5px #ff507900;
+  }
+}
+@keyframes outline-light {
+  0% {
+    background-position: 115% 50%;
+  }
+  100% {
+    background-position: -20% 50%;
+  }
+}
+@keyframes fold-open {
+  from {
+    opacity: 0.2;
+    transform: perspective(920px) rotateX(-5deg) translateY(40px) scale(0.972);
+  }
+}
+@keyframes mirror-light {
+  0% {
+    clip-path: polygon(125% 0, 160% 0, 160% 100%, 105% 100%);
+    transform: translateX(1.5%);
+  }
+  100% {
+    clip-path: polygon(0 0, 100% 0, 100% 100%, -20% 100%);
+    transform: none;
+  }
+}
+@keyframes mirror-dark {
+  0% {
+    clip-path: polygon(0 0, -5% 0, -25% 100%, 0 100%);
+    transform: translateX(-1.5%);
+  }
+  100% {
+    clip-path: polygon(0 0, 125% 0, 100% 100%, 0 100%);
+    transform: none;
+  }
+}
+@keyframes reflect {
+  from {
+    transform: translateX(-2%) scale(0.99);
+    filter: brightness(0.92);
+  }
+  to {
+    transform: translateX(3%) scale(1.02);
+    filter: brightness(1.13);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion='off']) {
+    &[data-mirror]::view-transition-old(root) {
+      animation: reflect 0.47s ease-out both;
+      mix-blend-mode: normal;
+    }
+    &[data-mirror]::view-transition-new(root) {
+      mix-blend-mode: normal;
+      animation: mirror-light 0.49s cubic-bezier(0.58, 0.04, 0.18, 1) both;
+    }
+    &[data-mirror='ink']::view-transition-new(root) {
+      animation-name: mirror-dark;
+    }
+    & .studio .theme-button svg {
+      animation: select-pop 0.38s var(--spring);
+    }
+    & .studio .ui-switch:before {
+      transition: transform 0.26s var(--spring);
+    }
+    & .studio :is(.panel-tabs, .cad-views, .layout-switcher):before {
+      transition:
+        transform 0.37s var(--spring),
+        opacity 0.16s ease,
+        border-radius 0.2s ease,
+        scale 0.25s var(--spring);
+    }
+    & .studio :is(.panel-tabs, .cad-views, .layout-switcher):active:before {
+      scale: 1.11 0.85;
+      border-radius: 22px;
+    }
+    & .studio :is(.panel-tabs, .layout-switcher, .cad-views) button {
+      transition: color 0.23s ease;
+    }
+    & .studio :is(.panel-tabs, .layout-switcher) :is(.active, [aria-pressed='true']) svg {
+      animation: select-pop 0.37s var(--spring);
+    }
+    & .studio :is(.met-back, .modal-backdrop, .live-studio-overlay, .lobby) {
+      animation: mist 0.21s both;
+    }
+    & .desk {
+      transition: transform 0.3s var(--glide);
+      animation: unfold 0.32s var(--glide) backwards;
+      transform-origin: 50% 45%;
+    }
+    & .desk[inert]:not([aria-busy='true']) {
+      transform: perspective(1450px) translateY(-0.8%) rotateX(2.3deg) scale(0.97);
+    }
+    & .met-modal,
+    & .modal-card,
+    & .confirm-glass[open] {
+      animation: unfold 0.32s var(--glide) both;
+      transform-origin: 50% 82%;
+    }
+    &
+      .studio
+      :is(
+        .met-scroll .met-results,
+        .data-measures input,
+        .solid-data:not(.compact),
+        .live-finishing p,
+        .pipeline-hud,
+        .camera-init,
+        .vlm-fields,
+        .vlm-advanced-body,
+        .room-size-form,
+        .upload-panel,
+        .hud-frame-box
+      ) {
+      animation: prompt-up 0.24s var(--glide);
+    }
+    & .studio :is(.project-row, .export-choice, .launch-grid button, .met-launch button, .take-profile) {
+      animation: stack-in 0.31s var(--glide) backwards;
+      animation-delay: calc(min(5, var(--order, 0)) * 36ms);
+    }
+    &
+      .studio
+      :is(.launch-grid button:nth-child(2), .met-launch button:nth-child(2), .export-choice:nth-child(3)) {
+      --order: 1;
+    }
+    & .studio :is(.launch-grid button:nth-child(3), .take-profile, .export-choice:nth-child(4)) {
+      --order: 2;
+    }
+    & .studio .export-choice:nth-child(5) {
+      --order: 3;
+    }
+    & .launch-copy {
+      animation: card-arrive 0.47s var(--glide);
+    }
+    & .panel-content {
+      animation: card-arrive 0.22s var(--glide);
+    }
+    & .studio .gleam,
+    & .studio .hull-submit,
+    & .studio .live-finish-btn,
+    & .studio .met-primary {
+      isolation: isolate;
+      position: relative;
+      overflow: hidden;
+    }
+    & .studio .gleam:after,
+    & .studio .hull-submit:after,
+    & .studio .live-finish-btn:after,
+    & .studio .met-primary:after {
+      content: '';
+      position: absolute;
+      inset: -3px auto -3px 0;
+      width: 46%;
+      background: linear-gradient(90deg, transparent, #ecf8ff43, transparent);
+      animation: stream 0.85s 0.46s both;
+      pointer-events: none;
+    }
+    & .studio .open-studio:before,
+    & .studio .dropzone:before,
+    & .studio .project-row.active:before {
+      content: '';
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      padding: 1px;
+      background: linear-gradient(112deg, transparent 35%, #a9ffff, transparent 65%) 100% 50%/340% 100%;
+      mask:
+        linear-gradient(#000 0 0) content-box,
+        linear-gradient(#000 0 0);
+      mask-composite: exclude;
+      animation: outline-light 1.7s 0.12s both;
+    }
+    & .studio .dropzone,
+    & .studio .project-row.active {
+      position: relative;
+    }
+    & .studio .live-status-pill {
+      animation: pill-open 0.33s var(--spring);
+    }
+    & .studio .recording .live-dot {
+      animation: voice 1.9s ease infinite;
+    }
+    & .status-island > div {
+      animation: pill-open 0.28s var(--spring);
+    }
+    & .sparkle i {
+      animation: spark 0.69s 0.13s var(--glide) both;
+    }
+    & .studio .live-coverage-fill,
+    & .studio .progress-fill {
+      transition: width 0.25s var(--glide);
+    }
+    & .studio .obj-item,
+    & .studio .open-file,
+    & .studio .export-choice,
+    & .studio .met-launch button,
+    & .studio .take-profile,
+    & .studio .hull-grid button {
+      transition:
+        background 0.2s,
+        border-color 0.24s,
+        translate 0.28s var(--spring);
+    }
+  }
+}
+@media (max-width: 900px) and (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion='off']) .studio .modal-card {
+    animation-name: fold-open;
+  }
+}
+@media (hover: hover) {
+  .studio
+    :is(
+      .project-row:hover,
+      .export-choice:enabled:hover,
+      .obj-item:hover,
+      .met-launch button:hover,
+      .take-profile:hover,
+      .hull-grid button:hover,
+      .icon-btn:hover,
+      .current-tools button:hover,
+      .btn-ghost:hover
+    ) {
+    background: var(--tint);
+    border-color: var(--ring);
+    color: var(--link);
+  }
+  .studio .chip-del:hover {
+    color: var(--danger);
+  }
+  .studio .btn-primary:hover,
+  .studio .met-primary:hover {
+    filter: brightness(1.06);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio *,
+  .studio *:before,
+  .studio *:after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+  .replay-art {
+    display: none;
+  }
+}
+[data-motion='off'] .studio *,
+[data-motion='off'] .studio *:before,
+[data-motion='off'] .studio *:after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+[data-motion='off'] .replay-art {
+  display: none;
+}
