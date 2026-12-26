@@ -4,6 +4,7 @@ import { createDemoRoomScan } from '../src/engine/demoRoom';
 import { createExportRoot, serializeRoom } from '../src/engine/exporters';
 import { createDefaultRoomStructure, resizeScan, unprojectPoint } from '../src/engine/roomFitter';
 import { buildVolume } from '../src/spatial/hull.js';
+import { surfaceMesh } from '../src/spatial/scene';
 import {
   attachHull,
   buildSurfaces,
@@ -39,6 +40,45 @@ describe('SpatialLab geometry', () => {
   test('views must include usable front and right silhouettes', () => {
     expect(() => buildVolume([shot(), null])).toThrow();
     expect(() => buildVolume([shot(), { ...shot(), mask: new Uint8Array(1920) }])).toThrow();
+  });
+  test('round sections preserve a narrow cylinder and reject background colour', () => {
+    const w = 50, h = 90, diameter = 22;
+    const mask = new Uint8Array(w * h), rgba = new Uint8ClampedArray(4 * w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const k = x + y * w;
+        mask[k] = Number(x >= 14 && x < 36 && y >= 4 && y < 86);
+        rgba.set(mask[k] ? [220, 60, 40, 255] : [0, 255, 0, 255], k * 4);
+      }
+    }
+    const view = { w, h, mask, rgba };
+    const { p, rgb } = buildVolume([view, view], true);
+    let samples = 0, squares = 0, green = 0;
+    for (let i = 0; i < p.length; i += 3) {
+      // Exclude the end caps. The cylinder height spans 82 lattice intervals.
+      if (Math.abs(p[i + 1]) > 0.38) continue;
+      squares += (82 * Math.hypot(p[i], p[i + 2]) - diameter / 2) ** 2;
+      samples++;
+      if (rgb[i + 1] > rgb[i]) green++;
+    }
+    expect(samples).toBeGreaterThan(1000);
+    expect(Math.sqrt(squares / samples)).toBeLessThan(0.08);
+    expect(green).toBe(0);
+  });
+  test('photographed colours keep their original lighting, clay retains shading', () => {
+    const surface = {
+      positions: new Float32Array([0,0,0, 1,0,0, 0,1,0]),
+      indices: new Uint32Array([0,1,2]),
+      colors: new Float32Array(9).fill(0.5),
+      views: 2,
+      source: 'silhouette' as const,
+    };
+    const photo = surfaceMesh(surface);
+    const clay = surfaceMesh(surface, 'clay');
+    expect(photo.material).toBeInstanceOf(THREE.MeshBasicMaterial);
+    expect(photo.material.vertexColors).toBe(true);
+    expect(clay.material).toBeInstanceOf(THREE.MeshStandardMaterial);
+    expect(clay.material.vertexColors).toBe(false);
   });
   test('closed model at input height, no extra room or floor, replace by id without moving', async () => {
     const scan = hullScan(buildVolume([shot(), shot()], true), 2, 0.25, 'sample');
