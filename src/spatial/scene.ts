@@ -14,7 +14,7 @@ export function surfaceMesh(
   const clay = mode === 'clay';
   // Camera textures already include scene lighting. Re-lighting them darkens
   // back-facing fragments and exaggerates seams between neighbouring patches.
-  const mat = surface.source !== 'silhouette' && !clay
+  const mat = !clay
     ? new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, toneMapped:false })
     : new THREE.MeshStandardMaterial({
         roughness: 0.86, color: clay ? 0xd8e1e8 : 0xffffff, side: THREE.DoubleSide,
@@ -76,7 +76,10 @@ export function objectGroup(
   mesh.scale.fromArray(o.size);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
-  if (selected && mesh.material instanceof THREE.MeshStandardMaterial) mesh.material.emissive.setHex(0x123849);
+  if (selected) {
+    if (mesh.material instanceof THREE.MeshStandardMaterial) mesh.material.emissive.setHex(0x123849);
+    else mesh.material.color.setHex(0xb5ecff);
+  }
   group.add(mesh);
   group.name = o.name;
   group.userData.objectId = mesh.userData.objectId = o.id;

@@ -144,6 +144,21 @@ function paintMask(a, c) {
   }
   g.putImageData(img, 0, 0);
 }
+// A two-cell empty border surrounds the occupied lattice in every direction.
+// A separable binomial filter estimates the fraction occupied near each edge.
+// Each pass has gain 16, so the final range is 0..4096 and fits in 16 bits.
+function surfaceDensity(field, nx, stride, scratch) {
+  let src = field;
+  for (const [pass, step] of [1, nx, stride].entries()) {
+    const dst = new Uint16Array(scratch, (pass % 2) * field.length * 2, field.length);
+    for (let i = 0; i < field.length; i++) {
+      dst[i] = (src[i - 2 * step] ?? 0) + 4 * (src[i - step] ?? 0) + 6 * src[i]
+        + 4 * (src[i + step] ?? 0) + (src[i + 2 * step] ?? 0);
+    }
+    src = dst;
+  }
+  return src;
+}
 // Intersect silhouettes on an orthographic voxel lattice.
 function buildVolume(views, roundSides = false, fine = false) {
   if (!views[0] || !views[1] || views.some((a) => a && !validMask(a)))
@@ -190,10 +205,12 @@ function buildVolume(views, roundSides = false, fine = false) {
     while (r >= 0 && !a.mask[k + r]) r--;
     return [((l + r - 2 * a.cx) * 0.5 * s) / a.width, (Math.max(1, r - l + 1) * 0.5 * s) / a.width];
   }
+  const sections = new Array(ny);
   for (let j = 2; j < ny - 2; j++) {
     let y = coord(j, ny),
       [cx, rx] = section(views[0], y, sx),
       [cz, rz] = section(views[1], y, sz);
+    if (roundSides) sections[j] = { cx, rx, cz, rz };
     for (let k = 2; k < nz - 2; k++)
       for (let i = 2; i < nx - 2; i++) {
         const x = coord(i, nx),
@@ -222,17 +239,39 @@ function buildVolume(views, roundSides = false, fine = false) {
     }
   if (largest.length < 100) throw Error('轮廓重叠不足，请检查方向和亮区');
   for (let i of largest) field[i] = 1;
+  // Reuse the completed flood-fill queue without retaining two extra volumes.
+  const density = surfaceDensity(field, nx, stride, queue.buffer);
   const pos = [],
     ix = [],
     edges = new Map();
   function point(i) {
     return [coord(i % nx, nx), coord(Math.floor(i / nx) % ny, ny), coord(Math.floor(i / stride), nz)];
   }
+  function radialOffset(i, v) {
+    const section = sections[Math.floor(i / nx) % ny];
+    if (!section) return NaN;
+    const { cx, rx, cz, rz } = section;
+    return (1 - Math.hypot((v[0] - cx) / rx, (v[2] + cz) / rz)) * Math.min(rx, rz);
+  }
   function edge(a, b) {
     const key = Math.min(a, b) * field.length + Math.max(a, b);
     if (edges.has(key)) return edges.get(key);
     let n = pos.length / 3;
-    pos.push(...scale3(plus(point(a), point(b)), 0.5));
+    // Keep the binary crossing topology, including thin parts. Only adjust
+    // positions along crossed edges, keeping adjacent vertices distinct.
+    const da = Math.max(100, field[a] ? density[a] - 2048 : 2048 - density[a]);
+    const db = Math.max(100, field[b] ? density[b] - 2048 : 2048 - density[b]);
+    const pa = point(a), pb = point(b);
+    let t = da / (da + db);
+    if (roundSides) {
+      // Use the measured elliptical section only when it actually clips the
+      // edge. Other views can still cut away parts of that section.
+      const ra = radialOffset(a, pa), rb = radialOffset(b, pb);
+      if (ra !== rb && (field[a] ? ra >= 0 && rb <= 0 : rb >= 0 && ra <= 0)) {
+        t = Math.max(0.03, Math.min(0.97, ra / (ra - rb)));
+      }
+    }
+    pos.push(...plus(scale3(pa, 1 - t), scale3(pb, t)));
     edges.set(key, n);
     return n;
   }
@@ -300,16 +339,22 @@ function buildVolume(views, roundSides = false, fine = false) {
     let weight = 0,
       c = [0, 0, 0],
       n = normal.subarray(i, i + 3);
-    for (let j=0;j<cameras.length;j++) {
-      const b=cameras[j];
-      let a = b.a,
-        k = project(b, p[i], p[i + 1], p[i + 2]);
-      if (!a.mask[k]) continue;
-      const facing=p[i]*b.dir[0]+p[i+1]*b.dir[1]+p[i+2]*b.dir[2];
-      if (visibleDepth[j][k]-facing>2/grid)continue;
-      let w = 0.001 + Math.max(0, dot3(n, b.dir)) ** 4;
-      for (let j = 0; j < 3; j++) c[j] += w * a.rgba[4 * k + j];
-      weight += w;
+    for (let j = 0; j < cameras.length; j++) {
+      const b = cameras[j], a = b.a;
+      const u = a.cx + p[i] * b.x + p[i + 2] * b.z;
+      const v = a.cy + p[i + 1] * b.y + p[i + 2] * b.t;
+      const x = Math.floor(u), y = Math.floor(v);
+      const depth = p[i] * b.dir[0] + p[i + 1] * b.dir[1] + p[i + 2] * b.dir[2];
+      const viewWeight = 0.001 + Math.max(0, dot3(n, b.dir)) ** 4;
+      // Blend subpixel colour without sampling background or occluded texels.
+      for (let dy = 0; dy <= 1; dy++) for (let dx = 0; dx <= 1; dx++) {
+        if (x + dx < 0 || x + dx >= a.w || y + dy < 0 || y + dy >= a.h) continue;
+        const k = x + dx + (y + dy) * a.w;
+        if (!a.mask[k] || visibleDepth[j][k] - depth > 2 / grid) continue;
+        const w = viewWeight * (dx ? u - x : 1 - (u - x)) * (dy ? v - y : 1 - (v - y));
+        for (let ch = 0; ch < 3; ch++) c[ch] += w * a.rgba[4 * k + ch];
+        weight += w;
+      }
     }
     for (let j = 0; j < 3; j++) rgb[i + j] = weight ? Math.round(c[j] / weight) : 174;
   }
