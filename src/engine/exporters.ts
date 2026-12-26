@@ -1,5 +1,6 @@
+import {makeSolid} from '../spatial/solid';
 import * as THREE from 'three';
-import { objectGroup, surfaceMesh } from '../spatial/scene';
+import { surfaceMesh } from '../spatial/scene';
 import { disposeGroupChildren } from '../components/furnitureModels';
 import type { RoomScanResult } from '../types';
 
@@ -90,7 +91,7 @@ export async function createExportRoot(scan: RoomScanResult, useSurface = false)
   }
   for (const obj of scan.objects) {
     if (obj.manualPoint) continue;
-    const group = objectGroup(obj, false, null, 'realistic');
+    const group = makeSolid(obj);
     const lines: THREE.Object3D[] = [];
     group.traverse((child) => {
       if (child instanceof THREE.Line) lines.push(child);
@@ -130,4 +131,27 @@ export function serializeRoom(scan: RoomScanResult, includePhotos = false) {
 export function exportRoomJSON(scan: RoomScanResult, includePhotos = false) {
   const blob = new Blob([serializeRoom(scan, includePhotos)], { type: 'application/json' });
   triggerDownload(blob, scan.id + (includePhotos ? '-with-photos.json' : '-roommap.json'));
+}
+
+// Standalone CAD interchange: local origin, Z-up, millimetres. Template
+// components remain separate shells, without an implicit boolean union.
+export async function toSolidSTL(obj:RoomScanResult['objects'][number]) {
+  if(obj.manualPoint)throw Error('定位点没有可导出的实体');
+  const {STLExporter}=await import('three/examples/jsm/exporters/STLExporter.js');
+  const root=new THREE.Group();
+  const solid=makeSolid(obj);
+  solid.position.set(0,0,0);
+  solid.rotation.set(0,0,0);
+  root.add(solid);
+  root.scale.setScalar(1000);
+  root.rotation.x=Math.PI/2;
+  root.updateMatrixWorld(true);
+  try{return new STLExporter().parse(root,{binary:true})}
+  finally{disposeGroupChildren(root)}
+}
+
+export async function exportSolidSTL(obj:RoomScanResult['objects'][number]){
+  const stl=await toSolidSTL(obj);
+  const name=obj.name.replace(/[^\p{L}\p{N}._-]/gu,'_').slice(0,60);
+  triggerDownload(new Blob([stl],{type:'model/stl'}),name+'-mm.stl');
 }

@@ -22,6 +22,7 @@ export function describeRoomSize(
 ): RoomSizeStatus | null {
   if (isDemo) return null;
   if (structure.kind === 'object' && structure.sizeSource !== 'user') {
+    if (structure.sizeSource === 'silhouette' && structure.depthObserved===false) return {label:'单面拟合 · 高度取输入值，背面未测量', unmeasured:true, warn:true};
     if (structure.sizeSource === 'silhouette') return { label:'高度由用户输入，宽深按轮廓推算', unmeasured:true, warn:true };
     if (structure.sizeSource !== 'depth') {
       return { label: '还没有测出目标的尺寸', unmeasured: true, warn: true };

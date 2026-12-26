@@ -473,6 +473,7 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
   const doubt = (1 - topConfidence) * Math.pow(0.6, members.length - 1);
   const { rawLabel, thumbnailUrl, note, primaryColor, accentColor } = best.sighting;
   const common = {
+    observations: members.length,
     id: '',
     name,
     rawLabel,
@@ -557,7 +558,7 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
  * object seen from several angles becomes one entry whose name and category are voted on, and
  * something reported once but missing from the other pictures of that spot is dropped.
  */
-export function fuseSightings(views: RecognizedView[], options: FusionOptions): FittedObject3D[] {
+export function fuseSightings(views: RecognizedView[], options: FusionOptions, links?: WeakMap<Sighting,string>): FittedObject3D[] {
   const placed = views.map((view, i) =>
     dropRepeats(view.sightings).map((s) => placeSighting(s, view, i, options.room))
   );
@@ -572,6 +573,7 @@ export function fuseSightings(views: RecognizedView[], options: FusionOptions): 
       const obj = toObject(c, views, options);
       // Stable while more pictures come in, so a selection in the live view survives
       obj.id = `obj-${views[first.viewIdx].frameIdx}-${placed[first.viewIdx].indexOf(first)}`;
+      if(links)for(const m of c.members)links.set(m.sighting,obj.id);
       return obj;
     })
     .sort((a, b) => b.confidence - a.confidence || b.size[0] - a.size[0])

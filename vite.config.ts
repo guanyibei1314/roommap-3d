@@ -35,15 +35,7 @@ export default defineConfig({
           // Serve the boot path locally, including on networks where esm.sh is unreachable.
           if (id.includes('/node_modules/three/build/')) return 'three';
           if (id.includes('/node_modules/react') || id.includes('/node_modules/scheduler/')) return 'react';
-          if (id.includes('/src/engine/videoExtractor')) return 'video';
-          if (id.includes('/src/engine/liveMapper')) return 'live-engine';
-          if (id.includes('/src/engine/demoRoom')) return 'demo';
-          if (/\/(?:src\/engine|shared)\//.test(id)) return 'engine';
-          if (id.includes('/src/components/furnitureModels') || id.includes('/src/spatial/scene.')) return 'furniture';
-          if (id.includes('/src/components/simRoomRenderer')) return 'sim-room';
-          if (id.includes('/src/components/DualViewport3D')) return 'viewport';
-          if (id.includes('/src/components/LiveScanView')) return 'live-ui';
-          if (id.includes('/src/components/')) return 'modals';
+          // Keep shared camera and CAD modules in Rollup’s dependency order.
         },
       },
     },
