@@ -1,3 +1,4 @@
+import {walkBounds,buildSurfaces,type DepthView} from '../spatial/geometry';
 import type { CameraPose, PipelineProgress, RoomScanResult, ScanSettings } from '../types';
 import { furnitureInFrame, fuseSightings, type RecognizedView } from './objectFusion';
 import { pickEvenIndices } from './panGeometry';
@@ -153,8 +154,11 @@ export async function reconstructAndFitRoom(
         return metric ? [{ ...fr, depthMap: metric.depth, pose: metric.pose }] : [];
       });
 
-  const { box } = measured?.solution ?? ASSUMED_ROOM;
-  const structure = measured?.structure ?? createDefaultRoomStructure();
+  const walk=settings.scanMotion==='walk'?walkBounds(frames.map(fr=>({
+    width:fr.depthWidth,height:fr.depthHeight,depthMap:fr.depthMap,pose:fr.pose,aspect:aspectOf(fr),
+  }))):undefined;
+  const { box } = walk ?? measured?.solution ?? ASSUMED_ROOM;
+  const structure = walk?.structure ?? measured?.structure ?? createDefaultRoomStructure();
   const topY = visibleTopY(Math.min(box.height, structure.height));
   const cx = (box.minX + box.maxX) / 2;
   const cz = (box.minZ + box.maxZ) / 2;
@@ -163,10 +167,12 @@ export async function reconstructAndFitRoom(
   const halfW = structure.width / 2;
   const halfD = structure.depth / 2;
 
+  const patches:DepthView[]=[];
   const voxelCloud = new VoxelPointCloud(0.03, 110000);
   for (const fr of frames) {
     const { depthMap, depthWidth: dw, depthHeight: dh, pose, keyframe } = fr;
     const { data: rgba } = await loadImageToCanvas(keyframe.dataUrl, dw, dh);
+    if(fr.inverseDepth||keyframe.tracked)patches.push({depthMap,rgba,width:dw,height:dh,pose,aspect:aspectOf(fr),image:keyframe.dataUrl,tracked:!!keyframe.tracked});
     const targetPerFrame = Math.max(2500, Math.floor(90000 / Math.max(1, frames.length)));
     const stride = Math.max(1, Math.round(Math.sqrt((dw * dh) / targetPerFrame)));
     fuseDepthFrame(
@@ -199,7 +205,7 @@ export async function reconstructAndFitRoom(
         map: fr.depthMap,
         width: fr.depthWidth,
         height: fr.depthHeight,
-        isMeasured: fr.inverseDepth !== undefined,
+        isMeasured: !!fr.keyframe.tracked || fr.inverseDepth !== undefined,
       },
       sightings: sightingsOf(fr),
     }));
@@ -215,6 +221,7 @@ export async function reconstructAndFitRoom(
     maxHalfD: halfD + 0.25,
     maxY: topY,
   });
+  if(walk&&!pointCloud.count)throw Error('没有稳定的三维点，请保持相邻画面重叠并缓慢侧移');
   if (replies.length > 0) {
     pipelineMode += settings.vlm.provider === 'builtin' ? ' + 内置云端视觉模型' : ' + 云端 VLM 语义增强';
   }
@@ -229,6 +236,7 @@ export async function reconstructAndFitRoom(
     vlmError:
       cloud.error && describeRecognitionFailure(replies.length, cloud.asked, cloud.error),
     pointCloud,
+    surfaces:buildSurfaces(patches,structure,box.rotation,cx,cz),
     trajectory,
     structure,
     objects,

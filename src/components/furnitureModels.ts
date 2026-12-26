@@ -347,7 +347,7 @@ function isTwoWheeler({ name, size: [w, , d] }: FittedObject3D): boolean {
 export function buildParametricFurniture(
   obj: ExtendedFittedObject,
   isSelected: boolean,
-  contactShadowTex: THREE.CanvasTexture,
+  contactShadowTex: THREE.CanvasTexture | null,
   renderMode: ModelRenderMode = 'realistic'
 ): THREE.Group {
   const group = new THREE.Group();
@@ -415,7 +415,7 @@ export function buildParametricFurniture(
   };
 
   // Grounded AO contact shadow beneath floor & tabletop objects (never under wall-mounted openings)
-  if (obj.supportSurface !== 'wall') {
+  if (contactShadowTex && obj.supportSurface !== 'wall') {
     const shadowGeo = new THREE.PlaneGeometry(w * 1.24, d * 1.24);
     const shadowMat = new THREE.MeshBasicMaterial({
       map: contactShadowTex,

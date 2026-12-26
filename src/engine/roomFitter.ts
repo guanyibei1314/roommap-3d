@@ -40,6 +40,15 @@ export function unprojectPoint(
   const cy = (0.5 - vNorm) * 2 * tanHalfY * depthM;
   const cz = -depthM;
 
+  if (pose.rotation) {
+    // Convert OpenCV camera axes (+Y down, +Z forward) to RoomMap world axes.
+    const R=pose.rotation;
+    return [
+      pose.position[0]+R[0]*cx-R[3]*cy-R[6]*cz,
+      pose.position[1]-R[1]*cx+R[4]*cy+R[7]*cz,
+      pose.position[2]-R[2]*cx+R[5]*cy+R[8]*cz,
+    ];
+  }
   const cosP = Math.cos(pose.pitch);
   const sinP = Math.sin(pose.pitch);
   const py = cy * cosP - cz * sinP;
@@ -407,6 +416,13 @@ export function fuseDepthFrame(
  * Stretches a finished scan to the given room size. Furniture keeps its own size (it comes from
  * typical dimensions, not from the room scale) and is re-snapped to the walls.
  */
+function rescaleDistance(o:FittedObject3D, trajectory:CameraPose[], sx:number,sz:number) {
+  if(o.distanceM===undefined)return undefined;
+  const origin=trajectory.find(p=>p.frameIndex===o.frameFirstSeen)?.position;
+  const x=o.position[0]-(origin?.[0]??0),z=o.position[2]-(origin?.[2]??0);
+  if(!x&&!z)return sx===sz?o.distanceM*sx:undefined;
+  return Number((o.distanceM*Math.hypot(x*sx,z*sz)/Math.hypot(x,z)).toFixed(2));
+}
 export function resizeScan<T extends ResizableScan>(
   scan: T,
   size: { width?: number; depth?: number; height?: number },
@@ -434,25 +450,24 @@ export function resizeScan<T extends ResizableScan>(
   }
   const moved = scan.objects.map((o) => ({
     ...o,
-    position: [o.position[0] * sx, o.position[1], o.position[2] * sz] as [number, number, number],
+    position: [o.position[0] * sx, o.manualPoint ? o.position[1]*sy : o.position[1], o.position[2] * sz] as [number, number, number],
     // The size of a room says nothing about its furniture, but here it is the thing itself
     size: (isObject
       ? [o.size[0] * sx, o.size[1] * sy, o.size[2] * sz].map((v) => Number(v.toFixed(2)))
       : [...o.size]) as [number, number, number],
-    distanceM:
-      typeof o.distanceM === 'number'
-        ? Number((o.distanceM * Math.sqrt(sx * sz)).toFixed(2))
-        : undefined,
+    // A scalar range alone has no bearing. Never apply a geometric mean of unrelated axes.
+    distanceM: rescaleDistance(o,scan.trajectory,sx,sz),
   }));
   return {
     ...scan,
     structure,
     pointCloud: { ...scan.pointCloud, positions },
+    surfaces: scan.surfaces?.map(s=>({...s,positions:s.positions.map((v,i)=>v*[sx,sy,sz][i%3])})),
     trajectory: scan.trajectory.map((p) => ({
       ...p,
       position: [p.position[0] * sx, p.position[1], p.position[2] * sz] as [number, number, number],
     })),
-    objects: isObject ? moved : refineRoomLayout(moved, structure),
+    objects: isObject ? moved : [...refineRoomLayout(moved.filter(o=>!o.manualPoint), structure),...moved.filter(o=>o.manualPoint)],
   };
 }
 

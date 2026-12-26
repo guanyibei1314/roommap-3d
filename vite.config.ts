@@ -46,7 +46,7 @@ export default defineConfig({
           if (id.includes('/src/engine/liveMapper')) return 'live-engine';
           if (id.includes('/src/engine/demoRoom')) return 'demo';
           if (/\/(?:src\/engine|shared)\//.test(id)) return 'engine';
-          if (id.includes('/src/components/furnitureModels')) return 'furniture';
+          if (id.includes('/src/components/furnitureModels') || id.includes('/src/spatial/scene.')) return 'furniture';
           if (id.includes('/src/components/simRoomRenderer')) return 'sim-room';
           if (id.includes('/src/components/DualViewport3D')) return 'viewport';
           if (id.includes('/src/components/LiveScanView')) return 'live-ui';

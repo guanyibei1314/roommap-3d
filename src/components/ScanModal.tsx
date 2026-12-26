@@ -208,7 +208,8 @@ export const ScanModal: React.FC<ScanModalProps> = ({
         file,
         settings.keyframeCount,
         (pct, msg) =>
-          setProgress({ stage: 'extracting', percent: Math.round(pct * 0.14), message: msg })
+          setProgress({ stage: 'extracting', percent: Math.round(pct * 0.14), message: msg }),
+        settings.scanMotion==='walk'
       );
       await runFullPipeline(keyframes);
     } catch (err) {
@@ -361,12 +362,14 @@ export const ScanModal: React.FC<ScanModalProps> = ({
                     className={settings.scanMotion === 'walk' ? 'active' : ''}
                     onClick={() => onUpdateSettings({ ...settings, scanMotion: 'walk' })}
                   >
-                    绕房间走一圈
+                    移动跟踪
                   </button>
                 </div>
               </div>
             </div>
 
+            <p className="modal-sub">{settings.scanMotion==='walk'?'先横移，再缓慢走动。推荐 5–30 秒连续视频，照片需高度重叠。按实测尺寸校准。':'请选择原地转满一圈的素材，局部扫拍会被展开成整圈。'}</p>
+            <p className="modal-sub">{settings.vlm.enabled&&(settings.vlm.provider==='builtin'||settings.vlm.apiKey.trim())?'已开启云端识别，选中画面会发送至识别服务。':'仅在本机分析画面，可在设置中开启云端识别。'}</p>
             <div className="tab-bar">
               <button className={tab === 'video' ? 'active' : ''} onClick={() => setTab('video')}>
                 <Film size={15} /> 上传扫房视频

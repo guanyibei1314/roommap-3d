@@ -29,9 +29,10 @@ import {
 import { RoomSizeEditor } from './components/RoomSizeEditor';
 import { createDemoRoomScan } from './engine/demoRoom';
 import { exportFittedRoomGLB, exportPointCloudPLY, exportRoomJSON } from './engine/exporters';
+import {calibrateReference} from './spatial/geometry';
 import { resizeScan } from './engine/roomFitter';
 import { deleteSavedScan, listSavedScans, saveScanToLocal } from './engine/storage';
-import type { RoomScanResult, ScanSettings } from './types';
+import type { FittedObject3D, RoomScanResult, ScanSettings } from './types';
 
 const LiveScanView = lazy(() =>
   import('./components/LiveScanView').then((m) => ({ default: m.LiveScanView }))
@@ -43,6 +44,8 @@ const VlmSettingsModal = lazy(() =>
   import('./components/VlmSettingsModal').then((m) => ({ default: m.VlmSettingsModal }))
 );
 
+const HullModal = lazy(() => import('./components/HullModal'));
+
 const SETTINGS_KEY = 'roommap3d_settings_v2';
 
 const DEFAULT_SETTINGS: ScanSettings = {
@@ -52,7 +55,7 @@ const DEFAULT_SETTINGS: ScanSettings = {
   keyframeCount: 12,
   mirror: 'auto',
   vlm: {
-    enabled: true,
+    enabled: false,
     provider: 'builtin',
     apiKey: '',
     baseUrl: '',
@@ -65,6 +68,10 @@ function loadInitialSettings(): ScanSettings {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw);
+    if(parsed.vlm?.apiKey){
+      parsed.vlm.apiKey='';
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(parsed));
+    }
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
@@ -83,12 +90,19 @@ export function App() {
   const [savedScans, setSavedScans] = useState<RoomScanResult[]>([]);
   const [activeScan, setActiveScan] = useState<RoomScanResult>(demoScan);
 
+  const [hullTarget,setHullTarget] = useState<FittedObject3D|null|undefined>(undefined);
+  const [viewSurface,setViewSurface] = useState(true);
+  const useSurface = Boolean(activeScan.surfaces?.length && viewSurface);
   const [layoutMode, setLayoutMode] = useState<ViewLayoutMode>('split');
   const [pointColorMode, setPointColorMode] = useState<PointColorMode>('rgb');
   const [modelRenderMode, setModelRenderMode] = useState<ModelRenderMode>('realistic');
   const [syncCameras, setSyncCameras] = useState(true);
   const [showThumbnails, setShowThumbnails] = useState(true);
+  const [locating,setLocating]=useState(false);
+  useEffect(()=>{setLocating(false);setMeasureMode(false);setReference(null)},[activeScan.id]);
   const [measureMode, setMeasureMode] = useState(false);
+  const [reference,setReference]=useState<number|null>(null);
+  const tracked=['tracking','reference'].includes(activeScan.structure.sizeSource??'');
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null);
@@ -113,7 +127,7 @@ export function App() {
   const updateSettings = (next: ScanSettings) => {
     setSettings(next);
     try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify({...next,vlm:{...next.vlm,apiKey:""}}));
     } catch {
       // ignore storage quota
     }
@@ -152,11 +166,16 @@ export function App() {
   }, [activeScan.objects, searchQuery]);
 
   const handleScanComplete = async (result: RoomScanResult) => {
-    setActiveScan(result);
+    setActiveScan(result);setMeasureMode(false);setReference(null);
+    setViewSurface(!result.id.startsWith('detail-'));
+    if(result.surfaces?.length) setLayoutMode('whitemodel');
+    setSearchQuery('');
+    setShowThumbnails(!result.surfaces?.length&&!result.objects.some(o=>o.surface));
     setSelectedObjectId(null);
     setReplayFrame(-1);
     setIsPlaying(false);
-    await saveScanToLocal(result);
+    try { await saveScanToLocal(result); }
+    catch { window.alert('本地存储不足，结果仍在当前页面，请先导出。');return; }
     const updated = await listSavedScans();
     setSavedScans(updated);
   };
@@ -184,6 +203,18 @@ export function App() {
       await saveScanToLocal(nextScan);
       setSavedScans(await listSavedScans());
     }
+  };
+
+  const markPoint=async(point:[number,number,number])=>{
+    const name=window.prompt('输入物体名称')?.trim().slice(0,48);
+    if(!name)return;
+    setLocating(false);
+    const item:FittedObject3D={name,manualPoint:true,id:'pin-'+Date.now(),supportSurface:'floor',rawLabel:'manual',
+      category:'object',confidence:0,position:point,size:[0,0,0],rotationY:0,frameFirstSeen:0,note:'手动标记的表面位置'};
+    const result={...activeScan,objects:[...activeScan.objects,item]};
+    setActiveScan(result);setSelectedObjectId(item.id);setSearchQuery('');
+    try{await saveScanToLocal(result);setSavedScans(await listSavedScans())}
+    catch{window.alert('无法保存标记，请先导出当前 JSON')}
   };
 
   const handleCalibrateSize = async (size: { width: number; depth: number; height: number }) => {
@@ -251,6 +282,7 @@ export function App() {
         </div>
 
         <div className="top-actions">
+          <button className="btn-ghost hull-launch" onClick={()=>setHullTarget(null)}>物体建模</button>
           <button
             className="btn-ghost hide-sm"
             onClick={() => setSidebarOpen((v) => !v)}
@@ -286,6 +318,7 @@ export function App() {
         <div className="stage-area">
           <DualViewport3D
             scan={activeScan}
+            useSurface={useSurface}
             layoutMode={layoutMode}
             pointColorMode={pointColorMode}
             modelRenderMode={modelRenderMode}
@@ -294,7 +327,9 @@ export function App() {
             replayFrame={replayFrame}
             selectedObjectId={selectedObjectId}
             onSelectObject={(id) => setSelectedObjectId(id)}
+            onLocate={locating?markPoint:undefined}
             measureMode={measureMode}
+            onMeasureDistanceChange={setReference}
             paused={liveScanOpen}
           />
 
@@ -375,7 +410,7 @@ export function App() {
 
             <button
               className={`dock-btn ${measureMode ? 'active danger' : ''}`}
-              onClick={() => setMeasureMode((v) => !v)}
+              onClick={() => {setLocating(false);setMeasureMode((v) => !v)}}
               title="空间两点测距"
             >
               <Ruler size={15} />
@@ -389,16 +424,32 @@ export function App() {
           <div className="inspector-section summary-card">
             <div className="meta-line">
               <span>{activeScan.structure.width}m × {activeScan.structure.depth}m × {activeScan.structure.height}m</span>
-              {activeScan.structure.kind !== 'object' && (
+              {!tracked && activeScan.structure.kind !== 'object' && (
                 <span>{(activeScan.structure.width * activeScan.structure.depth).toFixed(1)} m²</span>
               )}
             </div>
-            <RoomSizeEditor
+            {tracked?<div className="room-size-status warn">
+              <span>{activeScan.structure.sizeSource==='reference'?'已按已知间距缩放 · 扫描范围':'相对尺度 · 初始深度按 2 m 估算'}</span>
+              <button className="btn-export" onClick={()=>{
+                if(!measureMode||!reference||!useSurface){
+                  setLocating(false);setViewSurface(true);setLayoutMode('whitemodel');setMeasureMode(true);return;
+                }
+                const value=window.prompt('请输入两点的实测间距（米）',reference.toFixed(3));
+                if(!value)return;
+                try{void handleScanComplete(calibrateReference(activeScan,reference,Number(value)))}
+                catch(e){window.alert(String(e))}
+              }}>{measureMode&&reference&&useSurface?'输入间距':'两点标定'}</button>
+            </div>:<RoomSizeEditor
               key={activeScan.id}
               scan={activeScan}
               onCalibrate={handleCalibrateSize}
-            />
-            <p className="summary-text">{activeScan.summary}</p>
+            />}
+            {!!activeScan.surfaces?.length && <div className="hull-tools">
+              <button className={viewSurface?'btn-primary':'btn-ghost'} onClick={()=>setViewSurface(true)}>实拍表面</button>
+              <button className={!viewSurface?'btn-primary':'btn-ghost'} onClick={()=>{setLocating(false);setViewSurface(false)}}>家具模型</button>
+              <button className="btn-ghost" onClick={()=>{setLayoutMode('whitemodel');setViewSurface(true);setMeasureMode(false);setSelectedObjectId(null);setLocating(!locating)}}>{locating?'取消标记':'点选定位'}</button>
+            </div>}
+            <p className="summary-text">{activeScan.summary}{activeScan.objects.some(o=>o.manualPoint)?' 手动标记 '+activeScan.objects.filter(o=>o.manualPoint).length+' 处。':''}</p>
             <div className="pipeline-tag">{activeScan.pipelineMode}</div>
             {activeScan.vlmError && (
               <div className="error-alert" role="alert">
@@ -474,16 +525,20 @@ export function App() {
                           </button>
                         </div>
                       )}
-                      <div className="obj-meta">
+                      {obj.manualPoint?<div className="obj-meta">XYZ · {obj.position.map(n=>n.toFixed(3)).join(', ')} m</div>:<div className="obj-meta">
                         <span>
                           {typeof obj.distanceM === 'number'
                             ? `距离 ${obj.distanceM.toFixed(1)}m · ${Math.round(obj.confidence * 100)}%`
                             : `坐标 (${obj.position[0]}m, ${obj.position[2]}m)`}
                         </span>
                         <span>
-                          {obj.size[0]}×{obj.size[2]}×{obj.size[1]}m
+                          {[obj.size[0],obj.size[2],obj.size[1]].map(n=>+n.toFixed(4)).join('×')}m
                         </span>
-                      </div>
+                      </div>}
+                      {isSelected && <div className="hull-tools">
+                        <span>{obj.manualPoint?'手动定位':obj.surface?'多视角轮廓':obj.category==='object'?'尺寸拟合':'参数模型'}</span>
+                        <button className="btn-ghost" onClick={e=>{e.stopPropagation();setHullTarget(obj)}}>用照片重建外形</button>
+                      </div>}
                       {obj.note && <div className="obj-note">{obj.note}</div>}
                     </div>
                   </div>
@@ -495,8 +550,8 @@ export function App() {
           {/* SAVED SCANS & EXPORTS */}
           <div className="inspector-footer">
             <div className="export-row">
-              <button className="btn-export" onClick={() => exportFittedRoomGLB(activeScan)}>
-                <Download size={13} /> 导出 .GLB
+              <button className="btn-export" title="带贴图的 GLB 内含原始拍摄画面，分享前请先确认隐私" onClick={() => exportFittedRoomGLB(activeScan,useSurface).catch(e=>window.alert(String(e)))}>
+                <Download size={13} /> {useSurface&&activeScan.surfaces?.some(p=>p.texture)?'含贴图 ':''}GLB
               </button>
               <button className="btn-export" onClick={() => exportPointCloudPLY(activeScan)}>
                 <Download size={13} /> 导出 .PLY
@@ -506,13 +561,14 @@ export function App() {
               </button>
             </div>
 
+            {activeScan.keyframes.length>0 && !activeScan.isDemo && <button className="btn-export" onClick={()=>exportRoomJSON(activeScan,true)}>完整 JSON（包含拍摄画面）</button>}
             <div className="history-block">
               <div className="history-title">房间记录（本地存储）</div>
               <div className="history-chips">
                 <button
                   className={`history-chip ${activeScan.id === demoScan.id ? 'active' : ''}`}
                   onClick={() => {
-                    setActiveScan(demoScan);
+                    setActiveScan(demoScan);setViewSurface(false);setShowThumbnails(true);
                     setReplayFrame(-1);
                     setSelectedObjectId(null);
                   }}
@@ -524,7 +580,7 @@ export function App() {
                     key={s.id}
                     className={`history-chip ${activeScan.id === s.id ? 'active' : ''}`}
                     onClick={() => {
-                      setActiveScan(s);
+                      setActiveScan(s);setViewSurface(!s.id.startsWith('detail-'));setShowThumbnails(!s.surfaces?.length&&!s.objects.some(o=>o.surface));
                       setReplayFrame(-1);
                       setSelectedObjectId(null);
                     }}
@@ -574,6 +630,11 @@ export function App() {
           />
         )}
 
+        {hullTarget!==undefined && <HullModal scan={activeScan} target={hullTarget}
+          onClose={()=>setHullTarget(undefined)} onComplete={result=>{
+            setHullTarget(undefined);setShowThumbnails(false);setModelRenderMode('realistic');
+            setLayoutMode('whitemodel');void handleScanComplete(result);
+          }}/>}
         {settingsModalOpen && (
           <VlmSettingsModal
             open={settingsModalOpen}

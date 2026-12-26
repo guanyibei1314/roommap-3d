@@ -8,7 +8,7 @@ import {
   buildDimensionRulers,
   buildFloorDistanceLine,
   buildLeaderPinLabel,
-  buildParametricFurniture,
+
   buildRoomBoundsWireframe,
   buildScanFrustum,
   buildScannerAvatar,
@@ -22,6 +22,7 @@ import {
   type ExtendedFittedObject,
   type ModelRenderMode,
 } from './furnitureModels';
+import { objectGroup, surfaceMesh } from '../spatial/scene';
 import { describeRoomSize } from '../engine/roomSize';
 
 export type { ModelRenderMode };
@@ -34,12 +35,14 @@ interface DualViewport3DProps {
   layoutMode: ViewLayoutMode;
   pointColorMode: PointColorMode;
   modelRenderMode?: ModelRenderMode;
+  useSurface?: boolean;
   syncCameras: boolean;
   showThumbnails: boolean;
   replayFrame: number;
   selectedObjectId: string | null;
   onSelectObject: (id: string | null) => void;
   measureMode: boolean;
+  onLocate?: (point:[number,number,number])=>void;
   onMeasureDistanceChange?: (distMeters: number | null) => void;
   isLive?: boolean;
   /** Stops rendering while something else covers the view. */
@@ -157,6 +160,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
   layoutMode,
   pointColorMode,
   modelRenderMode = 'realistic',
+  useSurface = false,
   syncCameras,
   showThumbnails,
   replayFrame,
@@ -164,6 +168,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
   onSelectObject,
   measureMode,
   onMeasureDistanceChange,
+  onLocate,
   isLive = false,
   paused = false,
 }) => {
@@ -256,7 +261,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       const d = Math.max(2.4, scan.structure.depth);
       const h = Math.max(2.2, scan.structure.height);
       const isObject = scan.structure.kind === 'object';
-      const span = isObject ? Math.max(1.6, scan.structure.width, scan.structure.depth, scan.structure.height * 1.2) * 1.2 : Math.max(w, d);
+      const span = isObject ? Math.max(.08, scan.structure.width, scan.structure.depth, scan.structure.height * 1.2) * 1.2 : Math.max(w, d);
       const lookAt = isObject ? scan.structure.height * 0.42 : 0.72;
       const boost = computeAspectBoost();
 
@@ -264,8 +269,15 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       const target = new THREE.Vector3();
 
       if (preset === 'top') {
+        if(isObject){
+          pos.set(cx,span*1.55*boost,cz+.001);target.set(cx,lookAt,cz);
+        }else{
         pos.set(cx, (span * 1.48 + 1.1) * Math.min(1.3, boost * 0.96), cz + 0.14);
         target.set(cx, 0.0, cz + 0.12);
+        }
+      } else if(isObject && preset!=='iso'){
+        pos.set(cx+(preset==='eye'?span*1.2*boost:0),lookAt,cz+(preset==='eye'?0:span*1.2*boost));
+        target.set(cx,lookAt,cz);
       } else if (preset === 'interior') {
         pos.set(cx + w * 0.28, Math.min(1.52, h * 0.56), cz + d * 0.36);
         target.set(cx - w * 0.22, 0.86, cz - d * 0.24);
@@ -276,7 +288,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
         target.set(cx - sx * w * 0.2, 0.95, cz - sz * d * 0.28);
       } else {
         const dist = (isLive ? span * 1.02 : span * 1.08) * boost;
-        pos.set(cx + dist * 0.92, dist * 0.84 + 0.35, cz + dist * 1.02);
+        pos.set(cx + dist * 0.92, dist * 0.84 + (isObject ? 0 : 0.35), cz + dist * 1.02);
         target.set(cx, lookAt, cz);
       }
 
@@ -752,10 +764,12 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     wm.keyLight.shadow.camera.updateProjectionMatrix();
 
     disposeGroupChildren(pc.roomWireGroup);
+    pc.roomWireGroup.visible = !useSurface && scan.structure.kind!=='object';
     pc.roomWireGroup.add(buildRoomBoundsWireframe(cx, cz, width, depth, height));
 
     disposeGroupChildren(wm.roomGroup);
     wm.walls = [];
+    wm.roomGroup.visible = !useSurface && !scan.objects.some(obj => kind === 'object' && obj.surface);
 
     // Thick extruded architectural floor slab with baked AO oak/clay surface
     const slabH = 0.14;
@@ -902,7 +916,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       setMeasureLabel(null);
       onMeasureDistanceChange?.(null);
     }
-  }, [scan.id, scan.structure, modelRenderMode, isLive, onMeasureDistanceChange, applyCameraPreset, computeAspectBoost]);
+  }, [scan.id, scan.structure, useSurface, modelRenderMode, isLive, onMeasureDistanceChange, applyCameraPreset, computeAspectBoost]);
 
   const trajLen = scan.trajectory.length;
   const showAllFrames = isLive || replayFrame < 0;
@@ -1080,13 +1094,23 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     wm.wallMounted = [];
 
     const placedLabelAnchors: [number, number, number][] = [];
+    if (useSurface) {
+      for (const surface of scan.surfaces ?? []) {
+        wm.furnitureGroup.add(surfaceMesh(surface, modelRenderMode, () => invalidateRef.current()));
+      }
+    }
     for (const obj of visibleObjects) {
       const isSelected = obj.id === selectedObjectId;
-      const meshGroup = buildParametricFurniture(obj, isSelected, wm.contactShadowTex, modelRenderMode);
-      wm.furnitureGroup.add(meshGroup);
+      if(obj.manualPoint){
+        const marker=new THREE.Mesh(new THREE.SphereGeometry(.025,12,10),new THREE.MeshBasicMaterial({color:isSelected?0xf59e0b:0x00c9af}));
+        marker.position.fromArray(obj.position);marker.userData.objectId=obj.id;
+        wm.furnitureGroup.add(marker);
+      }
+      const meshGroup = useSurface||obj.manualPoint ? new THREE.Group() : objectGroup(obj, isSelected, wm.contactShadowTex, modelRenderMode);
+      if (!useSurface&&!obj.manualPoint) wm.furnitureGroup.add(meshGroup);
 
       // Subtle semantic 3D bounding wireframe in left Point Cloud viewport so clusters are instantly identifiable!
-      if (obj.supportSurface !== 'tabletop' || isSelected) {
+      if (!obj.manualPoint && (obj.supportSurface !== 'tabletop' || isSelected)) {
         const [sw, sh, sd] = obj.size;
         const wfGeo = new THREE.BoxGeometry(sw, sh, sd);
         const wf = new THREE.LineSegments(
@@ -1104,7 +1128,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       }
 
       let pinGroup: THREE.Group | undefined;
-      const shouldLabel = isSelected || (showThumbnails && obj.supportSurface !== 'tabletop');
+      const shouldLabel = obj.manualPoint || isSelected || (showThumbnails && obj.supportSurface !== 'tabletop');
       if (shouldLabel) {
         const distVal =
           typeof obj.distanceM === 'number' && Number.isFinite(obj.distanceM)
@@ -1142,7 +1166,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     }
 
     invalidateRef.current();
-  }, [visibleObjects, selectedObjectId, showThumbnails, modelRenderMode]);
+  }, [visibleObjects, selectedObjectId, showThumbnails, modelRenderMode, scan.surfaces, useSurface]);
 
   // --- RIGHT VIEW: Walking path, camera marker & distance lines ---
   useEffect(() => {
@@ -1273,13 +1297,18 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(ndc, wm.camera);
 
+    if(onLocate && useSurface){
+      const hit=raycaster.intersectObjects(wm.furnitureGroup.children,true).find(h=>h.object.userData.source);
+      if(hit)onLocate(hit.point.toArray());
+      return;
+    }
     if (measureMode) {
       const targets: THREE.Object3D[] = [wm.furnitureGroup];
-      if (wm.floorMesh) targets.push(wm.floorMesh);
-      const hits = raycaster.intersectObjects(targets, true);
+      if (wm.floorMesh && wm.roomGroup.visible) targets.push(wm.floorMesh);
+      const hits = raycaster.intersectObjects(targets, true).filter(h=>!useSurface||h.object.userData.source);
       if (hits.length > 0) {
         const pt = hits[0].point.clone();
-        pt.y = Math.max(0.03, pt.y);
+        pt.y = Math.max(0, pt.y);
         if (measurePointsRef.current.length >= 2) {
           measurePointsRef.current = [pt];
         } else {
@@ -1289,7 +1318,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
         disposeGroupChildren(wm.measureGroup);
         const pinMat = new THREE.MeshBasicMaterial({ color: 0xe11d48 });
         for (const p of measurePointsRef.current) {
-          const pin = new THREE.Mesh(new THREE.SphereGeometry(0.055, 16, 16), pinMat);
+          const pin = new THREE.Mesh(new THREE.SphereGeometry(Math.min(.035,scan.structure.height*.013), 16, 16), pinMat);
           pin.position.copy(p);
           wm.measureGroup.add(pin);
         }
@@ -1300,7 +1329,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
           const lineGeo = new THREE.BufferGeometry().setFromPoints([a, b]);
           const line = new THREE.Line(lineGeo, new THREE.LineBasicMaterial({ color: 0xe11d48 }));
           wm.measureGroup.add(line);
-          const text = `${dist.toFixed(2)} m`;
+          const text = `${dist.toFixed(3)} m`;
           setMeasureLabel(text);
           onMeasureDistanceChange?.(dist);
         } else {
@@ -1329,12 +1358,12 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     ? scan.objects.find((o) => o.id === selectedObjectId) || null
     : null;
 
-  const rightBadgeLabel =
+  const rightBadgeLabel = useSurface?'可见表面':isObjectScan && scan.objects.some(o=>o.surface)?'轮廓重建':
     modelRenderMode === 'hybrid'
       ? '虚实融合视图'
       : modelRenderMode === 'clay'
         ? '建筑白模视图'
-        : '实景 3D 重建';
+        : '拟合模型';
 
   return (
     <div className={`dual-viewport layout-${layoutMode} ${isLive ? 'is-live' : ''}`}>
@@ -1365,9 +1394,10 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
                 : '认出目标后测算尺寸'
               : scan.structure.sizeSource === 'depth'
                 ? `${scan.structure.width} × ${scan.structure.depth} m · ${scan.objects.length} 物体`
-                : '转满一圈后测算尺寸'
+                : scan.structure.sizeSource==='tracking'?'移动跟踪 · 相对尺度':'转满一圈后测算尺寸'
             : `${rightBadgeLabel} · ${scan.structure.width}m × ${scan.structure.depth}m${isObjectScan ? ` × 高${scan.structure.height}m` : ''}${sizeStatus?.unmeasured ? '（未测量）' : ''} · ${scan.objects.length} 物体`}
         </div>
+        {onLocate && useSurface && <div className="measure-banner">轻触物体底部中心，在可见表面标记位置</div>}
         {measureMode && (
           <div className="measure-banner">
             测距模式：{measureLabel || '点击 3D 房间任意两点估算距离'}
@@ -1390,12 +1420,13 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
               </div>
               <div className="sel-card-meta">
                 <span>
-                  尺寸 {selectedObj.size[0]}×{selectedObj.size[2]}×{selectedObj.size[1]}m
+                  {selectedObj.manualPoint?'标记位置 '+selectedObj.position.map(v=>v.toFixed(3)).join(', ')+' m':
+                    '尺寸 '+selectedObj.size.map(v=>+v.toFixed(3)).join(' × ')+' m（宽高深）'}
                 </span>
                 {typeof selectedObj.distanceM === 'number' && (
                   <span> · 距相机 {selectedObj.distanceM.toFixed(1)}m</span>
                 )}
-                <span> · 置信度 {Math.round(selectedObj.confidence * 100)}%</span>
+                {!selectedObj.manualPoint&&!selectedObj.surface&&<span> · 置信度 {Math.round(selectedObj.confidence * 100)}%</span>}
               </div>
             </div>
             <button

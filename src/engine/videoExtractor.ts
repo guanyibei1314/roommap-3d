@@ -1,3 +1,4 @@
+import {SpatialTracker,trackingAdvice} from '../spatial/tracker';
 import type { RawKeyframe } from '../types';
 import { votePanDirection } from './panGeometry';
 import { estimateOpticalFlowBetweenFrames, toGrayscale } from './visionAI';
@@ -46,7 +47,8 @@ function computeSharpness(ctx: CanvasRenderingContext2D, w: number, h: number): 
 export async function extractKeyframesFromVideo(
   file: File,
   targetCount: number,
-  onProgress?: (percent: number, msg: string) => void
+  onProgress?: (percent: number, msg: string) => void,
+  walk = false
 ): Promise<RawKeyframe[]> {
   const url = URL.createObjectURL(file);
   const video = document.createElement('video');
@@ -80,15 +82,42 @@ export async function extractKeyframesFromVideo(
   const keyframes: RawKeyframe[] = [];
 
   const seekTo = (timeSec: number) =>
-    new Promise<void>((resolve) => {
+    new Promise<void>((resolve,reject) => {
+      const timer=setTimeout(()=>{video.removeEventListener('seeked',handler);reject(Error('读取视频帧超时'))},10000);
       const clamped = Math.max(0.05, Math.min(duration - 0.05, timeSec));
       const handler = () => {
+        clearTimeout(timer);
         video.removeEventListener('seeked', handler);
         resolve();
       };
       video.addEventListener('seeked', handler);
       video.currentTime = clamped;
     });
+
+  if(walk){
+    // Track intervening frames too. Keep only a bounded set of pictures for reconstruction.
+    const tracker=new SpatialTracker();
+    const total=Math.max(3,Math.min(360,Math.ceil(duration*12)));
+    let window=-1;
+    try{
+      for(let i=0;i<total;i++){
+        const t=(i+.5)/total*duration;
+        await seekTo(t);ctx.drawImage(video,0,0,width,height);
+        const tracked=await tracker.step(canvas);
+        onProgress?.(Math.round((i+1)*100/total),tracker.hint);
+        if(!tracked)continue;
+        const slot=Math.floor(i*safeCount/total);
+        if(slot===window && keyframes.length>=3)continue;
+        if(keyframes.length>=safeCount)break;
+        window=slot;
+        keyframes.push({index:keyframes.length,timestamp:t,width,height,tracked,dataUrl:canvas.toDataURL('image/jpeg',.87)});
+      }
+      if(keyframes.length<3)throw Error(trackingAdvice);
+      return keyframes;
+    }finally{
+      tracker.dispose();URL.revokeObjectURL(url);
+    }
+  }
 
   // Keyframes are too far apart for optical flow, so the sweep direction is measured on
   // separate pairs of nearly consecutive frames.

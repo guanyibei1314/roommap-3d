@@ -30,10 +30,28 @@
 
 **RoomMap 3D** 是一款面向普通手机浏览器（如荣耀 200 Pro 等无 LiDAR 的 Android / iOS 手机）的**免安装 Web 端实时 3D 房间建图应用**。灵感来自单目视觉 + 云端 VLM + DfM（Depth from Motion）的室内语义重建方案，实现了边移动手机边生成**真实色彩 3D 体素点云**与**建筑级参数化白模**的双视图对照体验。
 
+### SpatialLab 合并版
+
+| 目标 | 入口与拍摄方式 | 结果与边界 |
+| --- | --- | --- |
+| 房间布局 | 实时建图或视频导入，选原地环拍。在原地慢转一整圈。 | 保留原有房间求解和家具清单。导入环拍会按整圈分配角度，短视频请用移动跟踪。 |
+| 局部环境表面 | 选移动跟踪。对准有纹理的静物先慢慢横移，再平稳走动。优先使用 5 至 30 秒连续视频。 | 匹配特征、三角测量、PnP 求相机位姿。没有可靠视差时暂停写入。仅显示有观测支持的区域，可能有孔洞和漂移。 |
+| 模型漏检 | 在实拍表面选点选定位，轻触物体底部中心并命名。 | 手动标记记录 XYZ，支持搜索和后续精修。轻量移动模式不自动猜测物体类别。 |
+| 单独建模 | 物体建模中添加正面、右侧，推荐补四个斜角。纯色背景，镜头平视，画面边缘留白。点缩略图检查亮区。 | 按输入高度推算宽、深。轮廓交集能恢复外形，无法可靠恢复内腔、隐蔽凹面和被遮挡部分。 |
+| 替换外形 | 物体清单选中目标，点用照片重建外形。 | 另存精修副本。已有模型保留位置、朝向和尺寸，手动标记按输入高度生成模型。实拍表面和原始点云保留原观测。 |
+
+移动跟踪首次按需加载同源 OpenCV.js，约 11 MB。单目尺度以初始中位深度 2 米为假设，界面显示的是扫描范围。用两点标定在可见表面点选已知间距的两个端点，再输入实测米数。标定会同比例缩放轨迹、点云、表面和物体，并另存副本。无法消除跟踪漂移或局部形变。
+
+新设置默认只在本机处理画面。曾经启用云端识别的浏览器会沿用开关，拍摄前可在设置中关闭。启用后会把选定画面发往配置的识别服务。自定义密钥只在当前页面使用，旧设置中的密钥会从本地存储移除。历史扫描使用本机 IndexedDB。
+
+- GLB 跟随当前表面或家具视图。带贴图 GLB 可能包含整张拍摄画面，分享前请确认隐私。
+- PLY 保留彩色点云。普通 JSON 去掉照片，完整 JSON 保留关键帧和贴图。两者都包含空间数据与物品名称。
+- 改动后运行 `bun run typecheck && bun run test && bun run build`。几何与导出回归用例位于 `test/spatial.test.ts`。
+
 ### 核心特性
 
 - **实时边走边建图（Live Mapping）**：直接调用手机后置摄像头与方向传感器（没有陀螺仪时改用画面位移推算朝向），深度推理在后台线程进行，移动镜头即可实时看到真彩点云、拟合墙体与识别出的家具白模同步生长；无摄像头设备也可一键切换内置 **3D 虚拟卧室模拟流** 体验完整链路。
-- **内置免配置云端视觉大模型**：后端基于 **Cloudflare Workers AI**（默认 `@cf/google/gemma-4-26b-a4b-it`，自动回退 `@cf/mistralai/mistral-small-3.1-24b-instruct`），开箱即用无需填写 API Key；同时保留可选的自定义 Gemini / OpenAI 兼容接口配置。
+- **内置免配置云端视觉大模型**：后端基于 **Cloudflare Workers AI**（默认 `@cf/google/gemma-4-26b-a4b-it`，自动回退 `@cf/mistralai/mistral-small-3.1-24b-instruct`），在设置中开启后无需填写 API Key；同时保留可选的自定义 Gemini / OpenAI 兼容接口配置。
 - **清晰的 3D 体素融合点云**：
   - 端侧后台自动加载 **Depth Anything V2 Small Metric Indoor (q8)** 估计深度。离线/弱网环境回退至平面几何光流 DfM，此模式只能把画面贴到默认尺寸的房间上，**不能测量尺寸**。
   - 深度梯度边缘掩码自动过滤前景与背景间的飞点拉丝。
@@ -81,7 +99,9 @@
     │   ├── LiveScanView.tsx          # 全屏实时建图工作台（相机 + 2D 框 + 实时 3D）
     │   ├── simRoomRenderer.ts        # 真实 3D 渲染卧室模拟摄像头（无摄像头演示/测试用）
     │   ├── ScanModal.tsx             # 视频上传 / 拍照引导 / 多图拼建弹窗
+    │   ├── HullModal.tsx             # 多角度照片和轮廓编辑
     │   └── VlmSettingsModal.tsx      # 内置免配置 VLM 与高级自定义接口设置
+    ├── spatial/                      # 视觉跟踪、轮廓重建、标定和表面几何
     └── engine/
         ├── liveMapper.ts             # LiveRoomMapper 实时增量建图引擎
         ├── recognition.ts            # 单张画面的云端家具识别
@@ -120,7 +140,7 @@ bun run build
 bun run start
 ```
 
-> 本地 Node 服务可通过环境变量 `GEMINI_API_KEY` 或 `OPENAI_API_KEY`（或在页面「设置 → 自定义接口」中填写）启用云端 VLM；部署到 Cloudflare Workers 后则自动使用内置 Workers AI，无需任何密钥。
+> 本地 Node 服务可通过环境变量 `GEMINI_API_KEY` 或 `OPENAI_API_KEY`（或在页面「设置 → 自定义接口」中填写）启用云端 VLM；部署到 Cloudflare Workers 后可在设置中开启内置 Workers AI，无需任何密钥。
 >
 > 端侧模型文件经本站 `/hf/` 路径从 Hugging Face 转发（仅限应用用到的文件），手机无法直连 Hugging Face 时也能加载。
 >
@@ -148,7 +168,7 @@ npx wrangler deploy
 ### Key Features
 
 - **Real-Time Live Mapping**: Captures rear camera frames together with the orientation sensor (or the image motion on phones without a gyroscope) and runs depth estimation in a background thread, so you watch the colored point cloud, fitted walls, and recognized furniture grow live while panning or walking. Includes a built-in **3D-rendered virtual bedroom simulator** for desktop or camera-less testing.
-- **Zero-Config Built-in Cloud VLM**: Powered out of the box by **Cloudflare Workers AI** (`@cf/google/gemma-4-26b-a4b-it` with automatic fallback to `@cf/mistralai/mistral-small-3.1-24b-instruct`)—no API keys required. Optional custom Gemini and OpenAI-compatible endpoints remain available under Advanced Settings.
+- **Zero-Config Built-in Cloud VLM**: Off by default for new installations. Once enabled in Settings, powered by **Cloudflare Workers AI** (`@cf/google/gemma-4-26b-a4b-it` with automatic fallback to `@cf/mistralai/mistral-small-3.1-24b-instruct`)—no API keys required. Optional custom Gemini and OpenAI-compatible endpoints remain available under Advanced Settings.
 - **Clean 3D Voxel-Fused Point Cloud**:
   - Automatically loads **Depth Anything V2 Small Metric Indoor (q8)** in the background for depth. Offline or on constrained networks it falls back to planar optical-flow DfM, which only projects the images onto a default-sized room and **cannot measure its size**.
   - Relative depth-discontinuity edge masking removes flying-pixel streaks between foreground furniture and background walls.
@@ -197,7 +217,7 @@ bun run build
 bun run start
 ```
 
-> For local Node usage, set `GEMINI_API_KEY` or `OPENAI_API_KEY` (or configure a custom provider in the Settings modal). When deployed on Cloudflare Workers, the built-in Workers AI binding works automatically with zero configuration.
+> For local Node usage, set `GEMINI_API_KEY` or `OPENAI_API_KEY` (or configure a custom provider in the Settings modal). When deployed on Cloudflare Workers, enable the built-in Workers AI provider in Settings.
 >
 > Model files are relayed from Hugging Face through the app's own `/hf/` path (only the files the app uses), so phones that cannot reach Hugging Face can still load them.
 >

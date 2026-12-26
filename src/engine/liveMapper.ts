@@ -1,3 +1,6 @@
+import {SpatialTracker,trackedDepth,scaleNotice} from '../spatial/tracker';
+import {walkBounds,buildSurfaces,type DepthView} from '../spatial/geometry';
+import type {TrackedView} from '../types';
 import type {
   CameraPose,
   FittedObject3D,
@@ -243,10 +246,17 @@ export class LiveRoomMapper {
   private orientation = new OrientationHistory();
   /** Sensor heading that counts as yaw 0, or null while there is no sensor heading. */
   private yawOrigin: number | null = null;
-  private velX = 0;
-  private velZ = 0;
-  private motionOffsetX = 0;
-  private motionOffsetZ = 0;
+  private tracker?:SpatialTracker;
+  private trackingHint='';
+  private walkFrames:DepthView[]=[];
+  private trackedBox?:RoomSolution["box"];
+
+  public dispose():void{
+    this.generation++;
+    this.tracker?.dispose();
+    this.tracker=undefined;
+    this.walkFrames=[];this.trackedBox=undefined;
+  }
 
   constructor(settings: ScanSettings, onUpdate: (update: LiveMapperUpdate) => void) {
     this.settings = settings;
@@ -270,12 +280,13 @@ export class LiveRoomMapper {
 
   /** Room solution all stored frames are converted to metres with. */
   private get solution(): RoomSolution {
+    if(this.trackedBox)return {...ASSUMED_ROOM,box:this.trackedBox};
     return this.measured?.solution ?? ASSUMED_ROOM;
   }
 
   private loadModels(): void {
     if (!this.usesModels) return;
-    void loadModel('depth', this.settings);
+    if(this.isPan) void loadModel('depth', this.settings);
     if (!this.useCloud) void loadModel('detector', this.settings);
   }
 
@@ -285,27 +296,6 @@ export class LiveRoomMapper {
    */
   public updateOrientation(yawRad: number | null, pitchRad: number, at = nowMs()): void {
     this.orientation.add(at, yawRad, clamp(pitchRad, -1.1, 0.9));
-  }
-
-  /**
-   * Translation cue from the accelerometer for walking scans. Integrated phone acceleration
-   * drifts by decimetres within seconds, so it is not used when the user stands still.
-   */
-  public updateMotion(ax: number, _ay: number, az: number, dtSec: number): void {
-    if (this.isPan) return;
-    if (!Number.isFinite(ax) || !Number.isFinite(az) || !Number.isFinite(dtSec)) return;
-    const dt = clamp(dtSec, 0.005, 0.25);
-    const fax = Math.abs(ax) > 0.28 ? clamp(ax, -3.5, 3.5) : 0;
-    const faz = Math.abs(az) > 0.28 ? clamp(az, -3.5, 3.5) : 0;
-
-    const decay = Math.exp(-dt * 4.8);
-    this.velX = clamp((this.velX + fax * dt * 0.32) * decay, -0.75, 0.75);
-    this.velZ = clamp((this.velZ + faz * dt * 0.32) * decay, -0.75, 0.75);
-
-    const cosY = Math.cos(this.yaw);
-    const sinY = Math.sin(this.yaw);
-    this.motionOffsetX = clamp(this.motionOffsetX + (this.velX * cosY + this.velZ * sinY) * dt, -2.2, 2.2);
-    this.motionOffsetZ = clamp(this.motionOffsetZ + (-this.velX * sinY + this.velZ * cosY) * dt, -2.2, 2.2);
   }
 
   /**
@@ -329,8 +319,8 @@ export class LiveRoomMapper {
 
       const aspect = srcW / srcH;
       const fovDeg = verticalFovDeg(aspect);
-      const workW = aspect >= 1 ? 240 : Math.max(135, Math.round(240 * aspect));
-      const workH = aspect >= 1 ? Math.max(135, Math.round(240 / aspect)) : 240;
+      const workW = !this.isPan ? Math.min(640,Math.round(640*aspect)) : aspect >= 1 ? 240 : Math.max(135, Math.round(240 * aspect));
+      const workH = !this.isPan ? Math.round(workW/aspect) : aspect >= 1 ? Math.max(135, Math.round(240 / aspect)) : 240;
       const flowW = aspect >= 1 ? 160 : 120;
       const flowH = aspect >= 1 ? 120 : 160;
 
@@ -352,8 +342,25 @@ export class LiveRoomMapper {
       this.prevGraySize = graySize;
 
       const yawBefore = this.yaw;
-      this.trackPose({ ...flow, shiftX }, sensor, flowW, flowH, fovDeg, aspect);
-      if (sensor && sensor.yaw !== null && !this.isTargetScan) this.calibrateViewAngle(gray, flowW, flowH, fovDeg, aspect);
+      let tracked:TrackedView|undefined;
+      if(!this.isPan){
+        const gen=this.generation;
+        const tracker=this.tracker??=new SpatialTracker();
+        if(!this.trackingHint){this.trackingHint=tracker.hint;this.emitUpdate()}
+        try{
+          tracked=await tracker.step(workCanvas);
+          if(gen!==this.generation||this.finishing)return;
+          this.trackingHint=tracker.hint;
+        }catch(e){
+          if(gen!==this.generation||this.finishing)return;
+          this.trackingHint=String(e);
+          this.emitUpdate();return;
+        }
+        if(!tracked){this.emitUpdate();return}
+        this.posX=tracked.position[0];this.posZ=tracked.position[2];
+        this.yaw=tracked.yaw;this.pitch=tracked.pitch;
+      }else this.trackPose({ ...flow, shiftX }, sensor, flowW, flowH, fovDeg, aspect);
+      if (this.isPan && sensor && sensor.yaw !== null && !this.isTargetScan) this.calibrateViewAngle(gray, flowW, flowH, fovDeg, aspect);
       if (dtMs > 0) {
         const rate = (Math.abs(wrapAngle(this.yaw - yawBefore)) / DEG) * (1000 / dtMs);
         this.turnRateDps = this.turnRateDps * 0.5 + rate * 0.5;
@@ -366,14 +373,15 @@ export class LiveRoomMapper {
       const pose: CameraPose = {
         frameIndex: this.acceptedFrames,
         timestamp: now / 1000,
-        position: [this.posX, CAMERA_HEIGHT_M, this.posZ],
+        position: tracked?.position??[this.posX, CAMERA_HEIGHT_M, this.posZ],
+        rotation:tracked?.rotation,
         yaw: this.yaw,
         pitch: this.pitch,
         fovDeg,
       };
       const flowMag = Math.hypot(flow.medianDx, flow.medianDy);
       const planarDepth = {
-        map: buildPlanarDfmMetricDepth(gray, flow.flowMagMap, flowMag, flowW, flowH, pose, aspect),
+        map: tracked?trackedDepth(tracked,flowW,flowH):buildPlanarDfmMetricDepth(gray, flow.flowMagMap, flowMag, flowW, flowH, pose, aspect),
         width: flowW,
         height: flowH,
       };
@@ -386,7 +394,8 @@ export class LiveRoomMapper {
         Math.hypot(this.posX - last.x, this.posZ - last.z) < 0.045 &&
         flowMag < 1.4;
 
-      this.offerView(source, srcW, srcH, pose, aspect, planarDepth, now);
+      if(tracked)this.offerView(workCanvas, workW, workH, pose, aspect, planarDepth, now);
+      else this.offerView(source, srcW, srcH, pose, aspect, planarDepth, now);
 
       if (!isStatic) {
         this.acceptedFrames++;
@@ -394,12 +403,24 @@ export class LiveRoomMapper {
         this.markYawCoverage(this.yaw);
         this.appendTrajectoryPose(pose);
         this.maybeCaptureKeyframe(workCanvas, pose.frameIndex);
-        // Only a stand-in: it paints the picture onto an empty default room
+        if(tracked){
+          const previous=this.walkFrames.at(-1)?.pose;
+          if(!previous || Math.hypot(this.posX-previous.position[0],this.posZ-previous.position[2])>.08
+            || Math.abs(wrapAngle(pose.yaw-previous.yaw))>.12){
+            if(this.walkFrames.length>=24)this.walkFrames=this.walkFrames.filter((_,i)=>i%2===0);
+            this.walkFrames.push({depthMap:planarDepth.map,rgba:flowRgba,width:flowW,height:flowH,
+              pose,aspect,tracked:true,image:workCanvas.toDataURL('image/jpeg',.82)});
+            const bounds=walkBounds(this.walkFrames);
+            this.structure=bounds.structure;
+            this.trackedBox=bounds.box;
+            this.rebuildObjects();
+          }
+        }
         if (this.aiFrameCount === 0 && !this.isTargetScan) {
           fuseDepthFrame(
             this.voxelCloud,
             { depthMap: planarDepth.map, rgba: flowRgba, width: flowW, height: flowH, pose, aspect, frameIdx: pose.frameIndex },
-            { stride: 2, weight: 1, topY: this.topY() }
+            { stride: 2, weight: 1, topY: tracked?8:this.topY() }
           );
           this.cloudDirty = true;
         }
@@ -447,10 +468,7 @@ export class LiveRoomMapper {
       this.posZ = -Math.cos(this.yaw) * 0.16;
       return;
     }
-    // Side-step along the camera's right vector (cos yaw, -sin yaw)
-    const step = Math.hypot(flow.medianDx, flow.medianDy) > 2.2 ? 0.14 : 0;
-    this.posX = clamp((this.posX + Math.cos(this.yaw) * step + this.motionOffsetX * 0.12) * 0.97, -2.2, 2.2);
-    this.posZ = clamp((this.posZ - Math.sin(this.yaw) * step + this.motionOffsetZ * 0.12) * 0.97, -2.2, 2.2);
+
   }
 
   /** Compares the turn measured by the gyroscope with how far the picture moved. */
@@ -512,6 +530,7 @@ export class LiveRoomMapper {
   }
 
   private viewKey(pose: CameraPose): string {
+    if(!this.isPan)return [yawBin(pose.yaw,VIEW_SECTORS),Math.round(pose.position[0]*2),Math.round(pose.position[2]*2)].join('/');
     return `${yawBin(pose.yaw, VIEW_SECTORS)}${pose.pitch < LOOKING_DOWN_RAD ? 'down' : ''}`;
   }
 
@@ -583,7 +602,7 @@ export class LiveRoomMapper {
   /** Full pictures take 5 MB each, too much for a phone to keep for a whole scan. */
   private releasePicture(v: ViewSlot): void {
     const isOver = (state: string) => state === 'done' || state === 'failed';
-    if (isOver(v.state) && isOver(v.depthState)) v.canvas.width = v.canvas.height = 0;
+    if (isOver(v.state) && (!this.isPan || isOver(v.depthState))) v.canvas.width = v.canvas.height = 0;
   }
 
   private canRecognize(v: ViewSlot): boolean {
@@ -597,7 +616,7 @@ export class LiveRoomMapper {
     const { map, width, height } = v.planarDepth;
     const detections = this.usesModels
       ? await detectFurniture(v.canvas, v.frameIdx)
-      : detectForegroundClustersFromDepth(v.canvas, map, width, height, v.frameIdx).slice(0, 2);
+      : !this.isPan?[]:detectForegroundClustersFromDepth(v.canvas, map, width, height, v.frameIdx).slice(0, 2);
     const sightings: Sighting[] = detections.map((d) => ({
       name: d.zhName,
       category: d.category,
@@ -676,7 +695,7 @@ export class LiveRoomMapper {
     pose: CameraPose;
     aspect: number;
   }): void {
-    if (!this.usesModels || this.depthInFlight || modelStatus('depth').state !== 'ready') return;
+    if (!this.isPan || !this.usesModels || this.depthInFlight || modelStatus('depth').state !== 'ready') return;
     const now = nowMs();
     const slot = this.views.find((v) => v.depthState === 'waiting' && this.isSettled(v, now));
     if (slot) {
@@ -795,6 +814,7 @@ export class LiveRoomMapper {
 
   private toRecognizedView(v: ViewSlot): RecognizedView {
     const base = { frameIdx: v.frameIdx, aspect: v.aspect, sightings: v.reply?.sightings ?? [] };
+    if(!this.isPan)return {...base,pose:v.pose,depth:{...v.planarDepth,isMeasured:true}};
     const metric = v.aiFrame && metricDepthFromRoom(v.aiFrame, this.solution);
     if (metric) {
       const { width, height } = v.aiFrame!;
@@ -885,7 +905,7 @@ export class LiveRoomMapper {
 
   private maybeCaptureKeyframe(canvas: HTMLCanvasElement, frameIdx: number): void {
     const turned = Math.abs(wrapAngle(this.yaw - this.lastKeyframeYaw));
-    if (this.keyframes.length > 0 && turned < 0.26) return;
+    if (this.keyframes.length > 0 && turned < 0.26 && (this.isPan||frameIdx%6!==0)) return;
     this.lastKeyframeYaw = this.yaw;
     if (this.keyframes.length >= MAX_KEYFRAMES) this.keyframes.splice(1, 1);
     this.keyframes.push({ index: frameIdx, dataUrl: canvas.toDataURL('image/jpeg', 0.68), detections: [] });
@@ -941,6 +961,7 @@ export class LiveRoomMapper {
   }
 
   private pipelineLabel(): string {
+    if(!this.isPan)return 'SpatialLab · 移动跟踪 · '+scaleNotice;
     if (this.isTargetScan) return '室外物体测量 · 地面与拍摄角度 + AI深度 + 云端识别';
     const depth =
       this.depthEngine() === 'dfm_planar' ? '平面光流DfM' : this.measured ? 'AI深度' : 'AI深度(未能测出尺寸)';
@@ -978,7 +999,7 @@ export class LiveRoomMapper {
   }
 
   private openWork(): { done: number; total: number } {
-    const modelUsable = this.usesModels && !['failed', 'idle'].includes(modelStatus('depth').state);
+    const modelUsable = this.isPan && this.usesModels && !['failed', 'idle'].includes(modelStatus('depth').state);
     const givenUp = this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES;
     let open = this.depthInFlight ? 1 : 0;
     let total = 0;
@@ -1063,6 +1084,12 @@ export class LiveRoomMapper {
       keyframes: this.keyframes,
     };
     if (this.isTargetScan) return result;
+    const {box}=this.solution;
+    const patches=this.isPan ? this.sortedAiFrames().flatMap(frame=>{
+      const metric=metricDepthFromRoom(frame,this.solution);
+      return metric?[{...frame,pose:metric.pose,depthMap:metric.depth}]:[];
+    }):this.walkFrames;
+    result.surfaces=buildSurfaces(patches,this.structure,box.rotation,(box.minX+box.maxX)/2,(box.minZ+box.maxZ)/2);
     return applyVlmRoomHint(result, averageRoomHint(replies.map((r) => r.roomHint)));
   }
 
@@ -1075,7 +1102,7 @@ export class LiveRoomMapper {
 
   /** Drops everything collected and starts over. */
   public reset(): void {
-    this.generation++;
+    this.dispose();
     this.sessionId = `live-${Date.now()}`;
     this.finishing = false;
     this.finishSignal = null;
@@ -1121,11 +1148,7 @@ export class LiveRoomMapper {
     this.posZ = 0;
     this.orientation = new OrientationHistory();
     this.yawOrigin = null;
-    this.velX = 0;
-    this.velZ = 0;
-    this.motionOffsetX = 0;
-    this.motionOffsetZ = 0;
-
+    this.trackingHint='';
     this.loadModels();
     this.emitUpdate();
   }
@@ -1150,6 +1173,7 @@ export class LiveRoomMapper {
 
   private getStats(): LiveMapperStats {
     return {
+      trackingHint:this.trackingHint,
       frameCount: this.acceptedFrames,
       pointCount: this.cloudSnapshot?.count ?? 0,
       objectCount: this.objects.length,

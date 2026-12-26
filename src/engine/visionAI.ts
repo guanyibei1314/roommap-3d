@@ -1,3 +1,4 @@
+import {trackImages,trackedDepth,scaleNotice} from '../spatial/tracker';
 import { sampleObjectColors } from './objectColor';
 import type {
   BoundingBox2D,
@@ -674,6 +675,8 @@ export async function processKeyframesVision(
   settings: ScanSettings,
   onProgress?: (p: PipelineProgress) => void
 ): Promise<{ frames: FrameVisionResult[]; pipelineMode: string }> {
+  const walk=settings.scanMotion==='walk';
+  if(walk && keyframes.some(k=>!k.tracked))keyframes=await trackImages(keyframes);
   const { hasDepth, hasDetector, modeLabel } = await loadModels(settings, onProgress);
   const cloudVlmActive = isCloudVlmConfigured(settings.vlm);
   // Photos are taken clockwise, as the capture instructions ask; videos carry a measured direction
@@ -712,7 +715,9 @@ export async function processKeyframesVision(
     let flowMagMap: Float32Array = new Float32Array(flowW * flowH);
     let medianFlow = 0;
 
-    if (prevGray) {
+    if(kf.tracked){
+      yaw=kf.tracked.yaw;pitch=kf.tracked.pitch;
+    } else if (prevGray) {
       const flow = estimateOpticalFlowBetweenFrames(prevGray, currGray, flowW, flowH);
       flowMagMap = flow.flowMagMap;
       medianFlow = Math.hypot(flow.medianDx, flow.medianDy);
@@ -732,25 +737,9 @@ export async function processKeyframesVision(
         yaw = uniformYaw + tinyRefine;
         const dpitch = (flow.medianDy / flowH) * fovRad * 0.2;
         pitch = clamp(pitch * 0.8 + (-0.09 + dpitch) * 0.2, -0.35, 0.2);
-      } else {
-        const measuredDyaw = yawDeltaFromFlow(flow.medianDx, flowW, fovDeg, aspect);
-        const baseStep = (Math.PI * 2) / Math.max(4, totalFrames);
-        const dyaw =
-          Math.abs(measuredDyaw) > baseStep * 0.45 ? measuredDyaw : panDirection * baseStep;
-        yaw += dyaw;
-        const dpitch = (flow.medianDy / flowH) * fovRad * 0.4;
-        pitch = clamp(pitch * 0.75 + dpitch, -0.45, 0.3);
       }
-
-      if (settings.scanMotion === 'walk') {
-        const stepMeters = 0.28;
-        // Side-step along the camera's right vector
-        posX = (posX + Math.cos(yaw) * stepMeters) * 0.96;
-        posZ = (posZ - Math.sin(yaw) * stepMeters) * 0.96;
-      } else {
         posX = Math.sin(yaw * 0.6) * 0.18;
         posZ = Math.cos(yaw * 0.6) * 0.16;
-      }
     } else if (typeof kf.gyroYaw === 'number') {
       yaw = (kf.gyroYaw * Math.PI) / 180;
     }
@@ -760,7 +749,8 @@ export async function processKeyframesVision(
     const pose: CameraPose = {
       frameIndex: i,
       timestamp: kf.timestamp,
-      position: [posX, camHeight, posZ],
+      position: kf.tracked?.position ?? [posX, camHeight, posZ],
+      rotation:kf.tracked?.rotation,
       yaw,
       pitch,
       fovDeg,
@@ -775,7 +765,7 @@ export async function processKeyframesVision(
         console.warn('Depth inference failed on frame', i, e);
       }
     }
-    const depthMap =
+    const depthMap = kf.tracked ? trackedDepth(kf.tracked,ai?.width??flowW,ai?.height??flowH,ai?.depthMap) :
       ai?.depthMap ??
       buildPlanarDfmMetricDepth(currGray, flowMagMap, medianFlow, flowW, flowH, pose, aspect);
     const depthWidth = ai?.width ?? flowW;
@@ -791,7 +781,7 @@ export async function processKeyframesVision(
       } catch (e) {
         console.warn('Object detection failed on frame', i, e);
       }
-    } else if (!cloudVlmActive) {
+    } else if (!cloudVlmActive && !walk) {
       detections = detectForegroundClustersFromDepth(fullCanvas, depthMap, depthWidth, depthHeight, i);
     }
 
@@ -808,7 +798,7 @@ export async function processKeyframesVision(
       keyframe: kf,
       pose,
       depthMap,
-      inverseDepth: ai?.inverseDepth,
+      inverseDepth: walk ? undefined : ai?.inverseDepth,
       depthWidth,
       depthHeight,
       depthPreviewUrl,
@@ -816,5 +806,5 @@ export async function processKeyframesVision(
     });
   }
 
-  return { frames, pipelineMode: modeLabel };
+  return { frames, pipelineMode: walk ? "SpatialLab · 移动跟踪 · "+scaleNotice : modeLabel };
 }
