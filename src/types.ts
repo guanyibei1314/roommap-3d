@@ -61,7 +61,7 @@ export interface Surface {
   positions: Float32Array;
   colors: Float32Array; // RGB in sRGB, 0..1
   indices: Uint32Array;
-  source: 'silhouette' | 'depth' | 'multiview';
+  source: 'feature' | 'silhouette' | 'depth' | 'multiview';
   views: number;
   uv?: Float32Array;
   texture?: string; // local JPEG data URL
@@ -114,7 +114,7 @@ export interface RoomStructure {
   /** 'object' = the size is that of a single thing scanned from outside, not of a room. */
   kind?: 'room' | 'object';
   /** Where width/depth come from. Missing on scans saved by older versions. */
-  sizeSource?: 'silhouette' | 'tracking' | 'reference' | 'depth' | 'vlm' | 'assumed' | 'user';
+  sizeSource?: 'design' | 'silhouette' | 'tracking' | 'reference' | 'depth' | 'vlm' | 'assumed' | 'user';
   sizeErrorPct?: number; // expected width/depth error for sizeSource 'depth'
   heightMeasured?: boolean;
   /** False if an object was only seen from one side, so that its depth is a guess. */
@@ -124,6 +124,7 @@ export interface RoomStructure {
 export type ObjectPlacement = 'against_wall' | 'corner' | 'center' | 'on_surface' | 'on_wall';
 
 export interface FittedObject3D {
+  part?: import('./spatial/part').Part;
   observations?: number;
   edited?: boolean;
   manualPoint?:boolean; // User-selected contact point, no inferred dimensions
@@ -154,6 +155,8 @@ export interface ScanKeyframeSummary {
 }
 
 export interface RoomScanResult {
+  paper?: import('./spatial/paper').PaperReading;
+  scaleReport?: {factor:number; samples:{name:string;observed:number;known:number;verify:boolean;error:number}[]};
   surfaces?: Surface[]; // in the same world frame as the point cloud
   id: string;
   title: string;

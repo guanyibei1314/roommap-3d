@@ -18,7 +18,13 @@ export function SolidData({ scan, item, live, onClear, onApply }: Props) {
   const geometry = item?.rawLabel === 'geometry';
   const actual = item?.edited || (!item && scan.structure.sizeSource === 'user');
   const confidence =
-    item && !geometry && !item.surface && !item.manualPoint && !scan.isDemo && item.confidence > 0;
+    item &&
+    !item.part &&
+    !geometry &&
+    !item.surface &&
+    !item.manualPoint &&
+    !scan.isDemo &&
+    item.confidence > 0;
   const volume = React.useMemo(() => (item ? solidLitres(item) : undefined), [item]);
   const valid = edit?.every((v) => Number(v) >= 1 && Number(v) <= 200000);
   return (
@@ -29,7 +35,8 @@ export function SolidData({ scan, item, live, onClear, onApply }: Props) {
           {item?.name ??
             (kind
               ? '目标外形'
-              : scan.structure.sizeSource === 'tracking' || scan.structure.sizeSource === 'reference'
+              : scan.structure.sizeSource === 'tracking' ||
+                  (scan.structure.sizeSource === 'reference' && !scan.structure.walls.length)
                 ? '扫描范围'
                 : '房间尺寸')}
         </strong>
@@ -110,8 +117,8 @@ export function SolidData({ scan, item, live, onClear, onApply }: Props) {
               )}
               {item.surface && <span>{item.surface.indices.length / 3} 面</span>}
               {kind && volume !== undefined && (
-                <span title="按封闭网格计算，未扣除空腔">
-                  模型体积 ≈
+                <span title={item.part ? '按参数扣除孔体积' : '按封闭网格计算，未扣除空腔'}>
+                  {item.part ? '净体积 ≈' : '模型体积 ≈'}
                   {volume < 1 ? +(volume * 1000).toPrecision(3) + ' cm³' : +volume.toPrecision(3) + ' L'}
                 </span>
               )}

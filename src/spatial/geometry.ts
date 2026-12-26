@@ -31,7 +31,7 @@ export function hullScan(
   views: number,
   height: number,
   title: string,
-  demo = false
+  demo = false,
 ): RoomScanResult {
   const { surface, extent } = normalizeHull(hull, views);
   const size = extent.map((n) => +((n * height) / extent[1]).toFixed(4)) as XYZ;
@@ -85,13 +85,9 @@ export function hullScan(
   };
 }
 
-export function attachHull(
-  scan: RoomScanResult,
-  id: string,
-  surface: Surface,
-  size?: XYZ
-): RoomScanResult {
+export function attachHull(scan: RoomScanResult, id: string, surface: Surface, size?: XYZ): RoomScanResult {
   if (!scan.objects.some((o) => o.id === id)) throw Error('未找到目标');
+  if (scan.objects.find((o) => o.id === id)?.part) throw Error('参数零件请使用编辑特征');
   // Preserve the original observations & scan. Replace only the selected model.
   return {
     ...scan,
@@ -108,7 +104,7 @@ export function attachHull(
             manualPoint: false,
             note: size ? '底部中心位于手动标记点，按输入高度估算' : '已按原位置和尺寸替换为多角度外形',
           }
-        : o
+        : o,
     ),
   };
 }
@@ -131,7 +127,7 @@ export function buildSurfaces(
   structure: RoomStructure,
   rotation = 0,
   cx = 0,
-  cz = 0
+  cz = 0,
 ): Surface[] {
   const result: Surface[] = [];
   const cos = Math.cos(rotation),
@@ -219,9 +215,7 @@ export function buildSurfaces(
 
 // Walk scans observe a volume, not wall positions. Size the viewport from robust depth
 // percentiles and include every camera. The very same transform is used for objects and GLB.
-export function walkBounds(
-  frames: Pick<DepthView, 'pose' | 'depthMap' | 'width' | 'height' | 'aspect'>[]
-) {
+export function walkBounds(frames: Pick<DepthView, 'pose' | 'depthMap' | 'width' | 'height' | 'aspect'>[]) {
   const x: number[] = [],
     z: number[] = [],
     y: number[] = [];
@@ -264,20 +258,27 @@ export function walkBounds(
 }
 
 /** Uniform two-point scale does not snap observations to an assumed floor plan. */
-export function calibrateReference(
-  scan: RoomScanResult,
-  observed: number,
-  actual: number
-): RoomScanResult {
+export function calibrateReference(scan: RoomScanResult, observed: number, actual: number): RoomScanResult {
+  if (scan.objects.some((o) => o.part)) throw Error('参数零件请通过编辑特征修改尺寸');
   const k = actual / observed;
   if (!Number.isFinite(k) || k <= 0 || observed < 0.001 || actual <= 0) throw Error('参考间距无效');
   const scale = (v: XYZ) => v.map((n) => n * k) as XYZ;
   const s = scan.structure;
   const structure: RoomStructure = {
     ...s,
-    width: +(s.width * k).toFixed(4),
-    depth: +(s.depth * k).toFixed(4),
-    height: +(s.height * k).toFixed(4),
+    center: [s.center[0] * k, s.center[1] * k],
+    floorY: s.floorY * k,
+    walls: s.walls.map((w) => ({
+      ...w,
+      start: [w.start[0] * k, w.start[1] * k],
+      end: [w.end[0] * k, w.end[1] * k],
+      height: w.height * k,
+      thickness: w.thickness * k,
+    })),
+    width: s.width * k,
+    depth: s.depth * k,
+    height: s.height * k,
+    sizeErrorPct: undefined,
     sizeSource: 'reference',
   };
   return {
@@ -295,6 +296,33 @@ export function calibrateReference(
       distanceM: o.distanceM === undefined ? undefined : o.distanceM * k,
     })),
     surfaces: scan.surfaces?.map((s) => ({ ...s, positions: s.positions.map((v) => v * k) })),
-    pipelineMode: '移动跟踪 · 按已知间距标定',
+    pipelineMode: scan.pipelineMode.split(' · 等比标定')[0] + ' · 等比标定',
+    scaleReport: {
+      factor: k,
+      samples: [
+        { name: '两点间距', observed: observed * 1000, known: actual * 1000, verify: false, error: 0 },
+      ],
+    },
   };
+}
+
+// Minimise squared length residuals. Check dimensions never participate in the fit.
+export type KnownLength = { name: string; observed: number; known: number; verify: boolean };
+export function solveScale(samples: KnownLength[]) {
+  if (samples.some((s) => ![s.known, s.observed].every((n) => Number.isFinite(n) && n >= 1 && n <= 200000)))
+    throw Error('参考距离应在 1–200000 mm 之间');
+  const fit = samples.filter((s) => !s.verify);
+  if (!fit.length) throw Error('请至少指定一个标定尺寸');
+  const factor =
+    fit.reduce((a, s) => a + s.observed * s.known, 0) / fit.reduce((a, s) => a + s.observed ** 2, 0);
+  if (factor < 0.01 || factor > 100) throw Error('比例偏差过大，请检查毫米单位');
+  return { factor, samples: samples.map((s) => ({ ...s, error: s.observed * factor - s.known })) };
+}
+export function applyScale(scan: RoomScanResult, samples: KnownLength[]) {
+  const report = solveScale(samples);
+  if (report.samples.some((s) => Math.abs(s.error) > s.known * 0.05 + 1e-7))
+    throw Error('参考尺寸相互冲突，偏差超过 5%，暂不应用');
+  const result = calibrateReference(scan, 1, report.factor);
+  result.scaleReport = report;
+  return result;
 }

@@ -16,6 +16,7 @@ type Props = {
   live?: boolean;
   paused?: boolean;
   unit?: string;
+  unscaled?: boolean;
 };
 function outline(mesh: T.Mesh, opacity: number) {
   const lines = new T.LineSegments(
@@ -54,7 +55,13 @@ function cadObject(obj: FittedObject3D, picked: boolean) {
   for (const m of meshes) {
     if (obj.surface && obj.rawLabel !== 'silhouette' && m.material instanceof T.MeshBasicMaterial) {
       const prior = m.material;
-      m.material = new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.56, side: T.DoubleSide });
+      m.material = new T.MeshStandardMaterial({
+        vertexColors: true,
+        flatShading: !!obj.part,
+        roughness: 0.56,
+        side: T.DoubleSide,
+      });
+      if (obj.part) outline(m, 0.6);
       prior.dispose();
     }
     if (!obj.surface && !m.children.length && m.geometry.getAttribute('position').count < 1000)
@@ -175,7 +182,7 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     const changed = props?.scan.id !== p.scan.id;
     const prev = props?.selected?.id;
     props = p;
-    dims = dimensions;
+    dims = dimensions && !p.unscaled;
     const single = p.scan.structure.kind === 'object',
       isolating = isolated && !!p.selected && !p.selected.manualPoint;
     const reset = changed || isolating !== solo || (isolating && prev !== p.selected?.id);
@@ -304,10 +311,7 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
       return;
     const r = canvas.getBoundingClientRect(),
       ray = new T.Raycaster();
-    ray.setFromCamera(
-      new T.Vector2((2 * (x - r.left)) / width - 1, 1 - (2 * (y - r.top)) / height),
-      camera,
-    );
+    ray.setFromCamera(new T.Vector2((2 * (x - r.left)) / width - 1, 1 - (2 * (y - r.top)) / height), camera);
     const hit = ray.intersectObjects(bodies.children, true).find((item) => item.object instanceof T.Mesh);
     let obj: T.Object3D | undefined = hit?.object;
     while (obj && obj.parent !== bodies) obj = obj.parent ?? undefined;
@@ -375,20 +379,24 @@ export function CadViewport(props: Props) {
       <div className="cad-caption">
         <strong>{selected?.name ?? (scan.id === 'demo-bedroom-01' ? '示例卧室' : scan.title)}</strong>
         <span>
-          {scan.isDemo
-            ? '演示数据'
-            : selected?.edited
-              ? '已设尺寸'
-              : scan.structure.sizeSource === 'assumed'
-                ? selected
-                  ? '几何估算 · 未标定'
-                  : '默认空间 · 未标定'
-                : scan.structure.sizeSource === 'user'
-                  ? '已校准'
-                  : scan.structure.sizeSource === 'reference'
-                    ? '参考标定'
-                    : '估算'}{' '}
-          · {props.unit ?? 'mm'}
+          {props.unscaled
+            ? '未标定'
+            : scan.isDemo
+              ? '演示数据'
+              : selected?.part
+                ? '参数设计'
+                : selected?.edited
+                  ? '已设尺寸'
+                  : scan.structure.sizeSource === 'assumed'
+                    ? selected
+                      ? '几何估算 · 未标定'
+                      : '默认空间 · 未标定'
+                    : scan.structure.sizeSource === 'user'
+                      ? '已校准'
+                      : scan.structure.sizeSource === 'reference'
+                        ? '参考标定'
+                        : '估算'}{' '}
+          {!props.unscaled && ' · ' + (props.unit ?? 'mm')}
         </span>
       </div>
       {failed && <div className="cad-failure">无法启动三维视图，请使用支持 WebGL 2 的浏览器。</div>}

@@ -20,7 +20,8 @@ export function describeRoomSize(
   structure: RoomStructure,
   isDemo: boolean | undefined
 ): RoomSizeStatus | null {
-  if (isDemo) return null;
+  if (isDemo||structure.sizeSource==='design') return null;
+  if(structure.sizeSource==='reference')return {label:'已按参考长度等比缩放',unmeasured:false,warn:false};
   if (structure.kind === 'object' && structure.sizeSource !== 'user') {
     if (structure.sizeSource === 'silhouette' && structure.depthObserved===false) return {label:'单面拟合 · 高度取输入值，背面未测量', unmeasured:true, warn:true};
     if (structure.sizeSource === 'silhouette') return { label:'高度由用户输入，宽深按轮廓推算', unmeasured:true, warn:true };
@@ -39,8 +40,6 @@ export function describeRoomSize(
   switch (structure.sizeSource) {
     case 'tracking':
       return {label:'跟踪范围 · 初始深度按 2 m 估算，需标定',unmeasured:true,warn:true};
-    case 'reference':
-      return {label:'已按已知间距缩放，显示为扫描范围',unmeasured:false,warn:false};
     case 'user':
       return { label: '已按你输入的实际尺寸校准', unmeasured: false, warn: false };
     case 'depth': {

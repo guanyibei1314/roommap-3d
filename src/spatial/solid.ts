@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import type { FittedObject3D, RoomScanResult } from '../types';
 import { objectGroup } from './scene';
+import { partVolume } from './part';
 import { resizeScan } from '../engine/roomFitter';
 
-export const mm = (n: number) => String(Math.round(n * 1000));
+export const mm = (n: number) => String(+(n * 1000).toFixed(2));
 export function sourceLabel(obj: FittedObject3D, scan: RoomScanResult) {
+  if (obj.part) return '参数设计';
   if (obj.manualPoint) return '手动定位';
   if (obj.edited) return '手动设定';
   if (obj.rawLabel === 'revolve') return '旋转拟合';
@@ -18,6 +20,7 @@ export function setDimensions(scan: RoomScanResult, id: string, mmValues: number
   const obj = scan.objects.find((o) => o.id === id);
   if (
     !obj ||
+    obj.part ||
     obj.manualPoint ||
     mmValues.length !== 3 ||
     !mmValues.every((n) => Number.isFinite(n) && n >= 1 && n <= 200000)
@@ -28,6 +31,7 @@ export function setDimensions(scan: RoomScanResult, id: string, mmValues: number
   const next = single ? resizeScan(scan, { width, depth, height }, 'user') : scan;
   return {
     ...next,
+    scaleReport: undefined,
     objects: next.objects.map((o) =>
       o.id === id ? { ...o, edited: true, size: [width, height, depth] as [number, number, number] } : o,
     ),
@@ -88,6 +92,7 @@ export function cornersOf({ size: [w, h, d], position: [x, y, z], rotationY: r }
 // Signed tetrahedra of a closed triangulated surface in its normalised local
 // coordinates. Convert the fitted model volume to litres, never to capacity.
 export function solidLitres(o: FittedObject3D) {
+  if (o.part) return partVolume(o.part) / 1e6;
   if (!o.surface || o.surface.source !== 'silhouette') return undefined;
   const { positions: p, indices: idx } = o.surface;
   let sixVolume = 0;

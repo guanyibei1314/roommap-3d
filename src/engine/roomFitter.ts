@@ -429,6 +429,7 @@ export function resizeScan<T extends ResizableScan>(
   sizeSource: NonNullable<RoomStructure['sizeSource']>
 ): T {
   const old = scan.structure;
+  if(scan.objects.some(o=>o.part))throw Error('请在参数零件中编辑尺寸');
   const structure = createDefaultRoomStructure(
     size.width ?? old.width,
     size.depth ?? old.depth,
@@ -463,6 +464,7 @@ export function resizeScan<T extends ResizableScan>(
   }));
   return {
     ...scan,
+    scaleReport:undefined,
     structure,
     pointCloud: { ...scan.pointCloud, positions },
     surfaces: scan.surfaces?.map(s=>({...s,positions:s.positions.map((v,i)=>v*[sx,sy,sz][i%3])})),
