@@ -205,14 +205,28 @@ export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
 
         <div className="settings-section">
           <label className="sec-title" htmlFor="lens-setting">原地环拍 · 镜头离地高（mm）</label>
-          <input type="number" id="lens-setting" inputMode="numeric" min={400} max={2200}
-            aria-invalid={!!lens&&!validLensHeight(Number(lens))} placeholder="留空按 1350 mm 估算"
-            value={lens} onChange={e=>{
-              const value=e.target.value;
-              setLens(value);
-              if(!value||validLensHeight(Number(value)))onChange({...settings,lensHeightMm:value?Number(value):undefined});
-            }} />
-          <p className="hint">{lens&&!validLensHeight(Number(lens))?'未保存。请输入 400 到 2200 之间的整数，或清空恢复默认。':'量后置镜头中心到地面的垂直距离。实时环拍和导入环拍视频共用此值，换拍摄高度时请更新。'}</p>
+          <div className="field-row">
+            <input
+              id="lens-setting"
+              type="number"
+              inputMode="numeric"
+              min={400}
+              max={2200}
+              style={{ width: '100%', minHeight: 44, fontSize: 16 }}
+              aria-invalid={!!lens && !validLensHeight(Number(lens))}
+              aria-describedby="lens-hint"
+              placeholder="留空按 1350 mm 估算"
+              value={lens}
+              onChange={(e) => {
+                const value = e.target.value;
+                setLens(value);
+                if (!value || validLensHeight(Number(value))) {
+                  onChange({ ...settings, lensHeightMm: value ? Number(value) : undefined });
+                }
+              }}
+            />
+          </div>
+          <p className="hint" id="lens-hint">{lens&&!validLensHeight(Number(lens))?'未保存。请输入 400 到 2200 之间的整数，或清空恢复默认。':'量后置镜头中心到地面的垂直距离。实时环拍和导入环拍视频共用此值，换拍摄高度时请更新。'}</p>
         </div>
 
         {/* KEYFRAME SAMPLING */}
