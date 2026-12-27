@@ -1,7 +1,7 @@
 import {walkBounds,buildSurfaces,type DepthView} from '../spatial/geometry';
 import type { CameraPose, PipelineProgress, RoomScanResult, ScanSettings } from '../types';
 import { furnitureInFrame, fuseSightings, type RecognizedView } from './objectFusion';
-import { pickEvenIndices } from './panGeometry';
+import { pickEvenIndices, validLensHeight } from './panGeometry';
 import { RECOGNITION_IMAGE_SIZE, recognizeImage, type RecognitionReply, type Sighting } from './recognition';
 import {
   applyVlmRoomHint,
@@ -10,7 +10,7 @@ import {
   measureRoom,
   visibleTopY,
 } from './roomFitter';
-import { ASSUMED_ROOM, metricDepthFromRoom, type DepthFrame } from './roomSolver';
+import { ASSUMED_ROOM, metricDepthFromRoom, partialDepth, type DepthFrame } from './roomSolver';
 import { sampleObjectColors } from './objectColor';
 import { cropBoxFromCanvas, loadImageToCanvas, type FrameVisionResult } from './visionAI';
 import { isCloudVlmConfigured } from './vlmRequest';
@@ -147,7 +147,12 @@ export async function reconstructAndFitRoom(
   // Once the room is known, depth is re-derived from it; frames without AI depth only know the
   // assumed room and would contradict it
   const frames = !measured
-    ? inputFrames
+    ? inputFrames.map(fr=>{
+        if(settings.scanMotion==='walk')return fr;
+        const source=toDepthFrame(fr);
+        const depth=source && partialDepth({...source, furniture:furnitureInFrame(source,recognized)});
+        return depth ? {...fr,depthMap:depth.depth} : fr;
+      })
     : inputFrames.flatMap((fr) => {
         const source = toDepthFrame(fr);
         const metric = source && metricDepthFromRoom(source, measured.solution);
@@ -188,7 +193,7 @@ export async function reconstructAndFitRoom(
       ...fr.pose,
       position: [
         Math.max(-halfW + 0.35, Math.min(halfW - 0.35, px * cosA - pz * sinA - cx)),
-        Math.max(0.95, Math.min(1.75, py)),
+        py,
         Math.max(-halfD + 0.35, Math.min(halfD - 0.35, px * sinA + pz * cosA - cz)),
       ],
       yaw: fr.pose.yaw - box.rotation,
@@ -199,6 +204,7 @@ export async function reconstructAndFitRoom(
     .filter((fr) => !useCloud || cloud.replies.has(fr.keyframe))
     .map((fr) => ({
       frameIdx: fr.keyframe.index,
+      knownLensHeight: !walk && validLensHeight(settings.lensHeightMm),
       pose: fr.pose,
       aspect: aspectOf(fr),
       depth: {
@@ -211,14 +217,15 @@ export async function reconstructAndFitRoom(
     }));
   const objects = fuseSightings(views, {
     room: box,
+    provisional: !walk && !measured,
     structure,
     headingTolerance: HEADING_TOLERANCE,
     matchBy: settings.scanMotion === 'pan360' ? 'bearing' : 'position',
   });
 
   const pointCloud = voxelCloud.exportTransformed(cosA, sinA, cx, cz, 0, 1, {
-    maxHalfW: halfW + 0.25,
-    maxHalfD: halfD + 0.25,
+    maxHalfW: !walk && !measured ? 9 : halfW + 0.25,
+    maxHalfD: !walk && !measured ? 9 : halfD + 0.25,
     maxY: topY,
   });
   if(walk&&!pointCloud.count)throw Error('没有稳定的三维点，请保持相邻画面重叠并缓慢侧移');
@@ -247,5 +254,7 @@ export async function reconstructAndFitRoom(
       depthPreviewUrl: f.depthPreviewUrl,
     })),
   };
+  // A visual room-size guess must not stretch metric observations.
+  if (walk || frames.some(f=>f.inverseDepth)) return result;
   return applyVlmRoomHint(result, averageRoomHint(replies.map((r) => r.roomHint)));
 }

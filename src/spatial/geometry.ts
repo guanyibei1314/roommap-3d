@@ -293,6 +293,8 @@ export function calibrateReference(scan: RoomScanResult, observed: number, actua
     pointCloud: { ...scan.pointCloud, positions: scan.pointCloud.positions.map((v) => v * k) },
     objects: scan.objects.map((o) => ({
       ...o,
+      // A new global scale invalidates the original absolute length check.
+      boxReading: Math.abs(k-1)<1e-8 ? o.boxReading : undefined,
       size: scale(o.size),
       position: scale(o.position),
       distanceM: o.distanceM === undefined ? undefined : o.distanceM * k,

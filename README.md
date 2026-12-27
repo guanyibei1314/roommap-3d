@@ -44,6 +44,26 @@
 - 圆环表示镜头扫过的方向，不能用来判断几何精度。平面点云依靠平面假设，深度估算来自单目模型。进入「对照」并拖动中间的圆形手柄，在同一视角下查看点云和拟合实体。可分别放大取景或三维视图，放大期间仍会采集。
 - 房间边界尚未确定时，保留局部物体，不在 CAD、模型或 GLB 中补默认墙体和地面。可用已知物体尺寸做比例标定，或在「参数」中填写实测房间尺寸。比例标定不会自动确定墙的位置。
 
+### 落地方体的双面测量
+
+1. **设镜头高**。在「界面与扫描设置」输入地面到后置镜头中心的垂直高度（400–2200 mm）。留空按 1350 mm 估计。实时环拍和导入环拍共用这个设置，换高度要重新量。在实时画面顶部修改镜头高度会重启扫描，先保存已有结果。局部深度仅在多行、多列地面采样相互支持时修正比例，未测到的墙不会截短 AI 深度。
+2. **拍到两面**。进入「实时建图 → 原地环拍」，用主摄 1×，让直角柜、箱子或电器的两面同时可见。物体应落在与拍摄者相同的水平地面上，外框三条竖边完整可见。要替换已有实体，先点它的识别框，再点「量方体」冻结画面。也可直接新增方体。
+3. **标六角**。按左下、近下、右下、左上、近上、右上的顺序点选。按住看放大镜，可拖动或逐像素微调。「贴边」在本机沿七条边寻找连续的亮度变化，核对边线是否落在外框上。吸到门缝、把手或阴影时点「还原」。遮挡、曲面、圆角和超广角会引入系统误差。
+4. **标定与复核**。选择正面（决定宽度）和测量对象。软件从六个角点拟合焦距、俯仰、横滚、相对位置和长宽高，用镜头离地高或一条实测边确定比例。建议再输入另一条实测边独立复核，偏差绝对值超过 5% 会禁止写入。复核只检查这条边，点选敏感度只反映角点扰动。单次测量只更新当前实体，房间比例和其他物体需分别校准。
+5. **保存与导出**。后续识别会保留已测尺寸。JSON 和实体 GLB 携带基准、复核和拟合记录，坐标与几何以米为单位。手动改尺寸或改变全局比例后清除失效的复核信息。普通识别仍依赖单目估算和物体类别，房间定位也受手机姿态影响。
+
+#### 可复现的合成测试
+
+运行 `bun scripts/box-benchmark.ts`。固定随机种子，250 组针孔投影中有 246 组完整入画，分辨率 1080 × 1440。镜头高度准确，两个面为均匀色块，角点横纵坐标分别叠加均匀噪声。比较两种方法均通过几何检查的同一批样本，统计宽、高、深三项绝对相对误差的第 95 百分位。
+
+| 坐标扰动 | 手动通过 | 贴边通过 | 两者均通过 | 手动 P95 | 贴边 P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ±2 px | 241 | 241 | 241 | 4.34% | 0.69% |
+| ±4 px | 239 | 241 | 238 | 8.40% | 0.80% |
+| ±8 px | 201 | 241 | 200 | 15.00% | 0.62% |
+
+各行进入统计的样本略有不同。测试仅覆盖理想图像中的点选误差，未模拟真实镜头畸变、反光、遮挡、姿态漂移和卷尺读数误差。实际尺寸用于下料或安装前请用实物复测。
+
 ### 纸面标定与参数零件
 
 1. **测薄板或垫圈**。从「物体建模 → 纸面标定」拍照或选图。在深色桌面上平铺白纸，单件深色薄板居中，四周至少留出 5% 的空白。尽量从正上方拍摄，避免阴影、反光和超广角。也可用「倾斜示例」检查流程。
@@ -91,7 +111,7 @@
   - 3 cm 空间哈希体素网格（`VoxelPointCloud`）实时去重均值融合，并剔除孤立悬浮噪点。
   - GPU 着色器支持**随视角动态切开前墙**，旋转任意角度都不会遮挡室内视野。
 - **建筑级参数化白模与空间距离感**：
-  - 转满一圈后即开始用全部深度帧联合求解房间长宽高（深度网络直接输出米数，再结合约 1.35 m 的手持高度定尺度），并标注误差范围；测不准或无法测量时会明确提示，可随时输入实际尺寸校准。竖屏、原地转满一圈效果最好。
+  - 转满一圈后即开始用全部深度帧联合求解房间长宽高（深度网络直接输出米数，再结合实测镜头离地高度定尺度，未填写时按 1.35 m 估算），并标注误差范围；测不准或无法测量时会明确提示，可随时输入实际尺寸校准。竖屏、原地转满一圈效果最好。
   - 每个方向自动挑最清晰的一张送云端识别；同一件家具在多张画面里的结果按方位合并、投票命名，只出现一次且被其他画面否定的误报会被剔除。识别出的家具还用来区分柜子和墙面，提高尺寸测量的稳定性。
   - 自动屏蔽窗帘/挂画/地毯等非家具误建；家具按真实尺寸贴墙对齐，每件都放到离实测位置最近的空位上，不会互相穿插（椅子可以伸到桌下）。
   - 三点建筑泥塑布光、墙厚与踢脚线、柔和落地接触阴影、随视角动态切墙、外圈 **宽 / 深 / 高** 3D 尺规、地面虚线距离尺，以及 **透视 / 俯视 / 内景 / 漫游** 一键视角切换。
@@ -208,7 +228,7 @@ npx wrangler deploy
   - 3 cm spatial hash voxel grid (`VoxelPointCloud`) averages repeated observations and prunes isolated outlier noise.
   - Custom GPU vertex shader dynamically **cuts away camera-facing front walls** so the room interior stays unobstructed from any orbit angle.
 - **Architectural White Model with Spatial Depth & Scale**:
-  - Once you have turned full circle, all depth frames are solved jointly for the room's width, depth and height (scaled by an assumed ~1.35 m hand-held camera height) with an error range. Unreliable or unmeasured sizes are labelled, and you can enter tape-measured values at any time. Works best in portrait orientation, turning a full circle on the spot.
+  - Once you have turned full circle, all depth frames are solved jointly for the room's width, depth and height (using the entered lens height above the floor, or an assumed 1.35 m if unset) with an error range. Unreliable or unmeasured sizes are labelled, and you can enter tape-measured values at any time. Works best in portrait orientation, turning a full circle on the spot.
   - Sends the sharpest picture of every direction for recognition, then merges the sightings of each object by bearing, votes on its name, and drops one-off reports that other pictures contradict. Recognized furniture also helps tell wardrobes from walls when measuring the room.
   - Filters out things that are not furniture (wall art, rugs, curtains), snaps wall-backed furniture flush against walls with inward orientation, and resolves floor AABB collisions.
   - 3-point clay studio lighting, wall thickness & baseboards, grounded soft contact shadows, dynamic camera-facing wall cutaway, outer **Width / Depth / Height** 3D rulers, dashed floor distance lines, and one-tap **Iso / Top-Down / Interior / Walk-Through** camera presets.

@@ -129,6 +129,7 @@ export interface FittedObject3D {
   part?: import('./spatial/part').Part;
   observations?: number;
   edited?: boolean;
+  boxReading?: import('./engine/boxMeasure').Reading;
   manualPoint?:boolean; // User-selected contact point, no inferred dimensions
   surface?: Surface; // normalized object coordinates, bottom centre at the origin
   id: string;
@@ -184,6 +185,8 @@ export interface VlmConfig {
 }
 
 export interface ScanSettings {
+  /** Actual lens centre above the floor during a stationary sweep, in mm. */
+  lensHeightMm?: number;
   mode: 'ai_hybrid' | 'dfm_fast';
   scanMotion: 'pan360' | 'walk';
   /** What a live scan is about: the room around the user, or one thing outdoors. */

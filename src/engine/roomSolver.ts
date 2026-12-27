@@ -512,11 +512,56 @@ function frameRays(frame: DepthFrame): FrameRays {
   return { n, rx, ry, yaw: pose.yaw, pitch: pose.pitch, camX, camY, camZ };
 }
 
+/**
+ * For an incomplete sweep estimate a multiplicative correction only from rays
+ * consistent with the floor across several distinct rows and columns. A wall
+ * or an appliance can cover part or all of the lower frame. Never clip valid
+ * returns against the synthetic room box, even with no usable floor.
+ */
+export function partialDepth(frame:DepthFrame, viewScale=1){
+  const {width:w,height:h,inverseDepth}=frame;
+  if(w<1||h<1||inverseDepth.length!==w*h)return null;
+  const pose=correctedPose(frame.pose,{...ASSUMED_ROOM,viewScale});
+  const prior=INDOOR_DEPTH_SCALE*viewScale;
+  const tanY=Math.tan(pose.fovDeg*Math.PI/360);
+  const samples:{scale:number;x:number;y:number}[]=[];
+  for(let j=0;j<9;j++){
+    const row=Math.floor(h*(.53+.054*j));
+    const v=(row+.5)/h;
+    const down=2*(v-.5)*tanY*Math.cos(pose.pitch)-Math.sin(pose.pitch);
+    if(down<.18)continue;
+    for(let i=0;i<15;i++){
+      const col=Math.floor(w*(.04+.065*i)),u=(col+.5)/w;
+      if(frame.furniture?.some(b=>u>=b.x&&u<=b.x+b.w&&v>=b.y&&v<=b.y+b.h))continue;
+      const scale=down/(pose.position[1]*inverseDepth[row*w+col]);
+      if(scale>prior*.62&&scale<prior*1.62)samples.push({scale,x:col,y:row});
+    }
+  }
+  samples.sort((a,b)=>a.scale-b.scale);
+  let best=0,scale=prior;
+  for(let i=0;i<samples.length;i++){
+    const group=samples.filter(s=>Math.abs(s.scale/samples[i].scale-1)<.055);
+    if(group.length<Math.max(20,samples.length*.32)||group.length<=best)continue;
+    if(new Set(group.map(s=>s.x)).size<7||new Set(group.map(s=>s.y)).size<4)continue;
+    if(!group.some(s=>s.y>=Math.floor(h*.908)))continue;
+    scale=group[Math.floor(group.length/2)].scale;
+    best=group.length;
+  }
+  const depth=new Float32Array(w*h);
+  let valid=0;
+  for(let i=0;i<depth.length;i++){
+    const d=1/(inverseDepth[i]*scale);
+    if(Number.isFinite(d)&&d>=.25&&d<=12){depth[i]=d;valid++}
+  }
+  return valid ? {pose, depth, floorSupport:best}:null;
+}
+
 /** Converts a frame's depth to real metres with the solved room as reference. */
 export function metricDepthFromRoom(
   frame: DepthFrame,
   solution: RoomSolution
 ): { depth: Float32Array; pose: CameraPose } | null {
+  if (solution === ASSUMED_ROOM) return partialDepth(frame);
   const prepared = prepareFrame(frame);
   if (!prepared) return null;
   const params = toParams(solution);

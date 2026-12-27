@@ -11,7 +11,7 @@ import type {
 } from '../types';
 import { loadModel, runDepth, runDetector } from './inference';
 import type { DepthOutput } from './inferenceProtocol';
-import { PAN_CLOCKWISE, verticalFovDeg, yawDeltaFromFlow } from './panGeometry';
+import { PAN_CLOCKWISE, verticalFovDeg, yawDeltaFromFlow, lensHeight } from './panGeometry';
 import { ASSUMED_ROOM, metricDepthFromRoom } from './roomSolver';
 import { isCloudVlmConfigured } from './vlmRequest';
 
@@ -334,7 +334,7 @@ export function buildPlanarDfmMetricDepth(
   const ceilH = clamp(roomPrior?.height ?? ASSUMED_ROOM.box.height, 2.35, 3.35);
 
   const camX = clamp(pose.position[0], -halfW + 0.28, halfW - 0.28);
-  const camY = clamp(pose.position[1] || 1.32, 0.7, ceilH - 0.45);
+  const camY = clamp(pose.position[1] || 1.32, 0.4, ceilH - 0.12);
   const camZ = clamp(pose.position[2], -halfD + 0.28, halfD - 0.28);
 
   const normBase = Math.max(2.2, Math.abs(medianFlow));
@@ -692,7 +692,7 @@ export async function processKeyframesVision(
   let pitch = -0.09;
   let posX = 0;
   let posZ = 0;
-  const camHeight = 1.35;
+  const camHeight = walk ? 1.35 : lensHeight(settings.lensHeightMm);
   const totalFrames = keyframes.length;
 
   const frames: FrameVisionResult[] = [];
