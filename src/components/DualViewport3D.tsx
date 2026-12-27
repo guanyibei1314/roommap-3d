@@ -25,7 +25,7 @@ import {
 } from './furnitureModels';
 import { frameObserved } from '../spatial/framing';
 import { objectGroup, surfaceMesh } from '../spatial/scene';
-import { describeRoomSize } from '../engine/roomSize';
+import { describeRoomSize, hasUnknownBounds } from '../engine/roomSize';
 
 export type { ModelRenderMode };
 export type ViewLayoutMode = 'split' | 'pointcloud' | 'whitemodel';
@@ -796,7 +796,8 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     wm.keyLight.shadow.camera.updateProjectionMatrix();
 
     disposeGroupChildren(pc.roomWireGroup);
-    pc.roomWireGroup.visible = !useSurface && scan.structure.kind!=='object';
+    const assumed = hasUnknownBounds(scan);
+    pc.roomWireGroup.visible = !assumed && !useSurface && scan.structure.kind!=='object';
     pc.roomWireGroup.add(buildRoomBoundsWireframe(cx, cz, width, depth, height));
 
     disposeGroupChildren(wm.roomGroup);
@@ -827,15 +828,19 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     floorMesh.position.set(cx, -slabH / 2, cz);
     floorMesh.receiveShadow = true;
     floorMesh.castShadow = true;
+    floorMesh.visible=!assumed;
     wm.roomGroup.add(floorMesh);
-    wm.floorMesh = floorMesh;
+    wm.floorMesh = assumed ? undefined : floorMesh;
 
     wm.roomGroup.add(buildArchitecturalFloorGrid(cx, cz, width, depth));
 
-    const { group: rulersGroup, heightGroup } = buildDimensionRulers(cx, cz, width, depth, height);
-    wm.rulersGroup = rulersGroup;
-    wm.heightRulerGroup = heightGroup;
-    wm.roomGroup.add(rulersGroup);
+    wm.rulersGroup = wm.heightRulerGroup = undefined;
+    if (!assumed) {
+      const { group: rulersGroup, heightGroup } = buildDimensionRulers(cx, cz, width, depth, height);
+      wm.rulersGroup = rulersGroup;
+      wm.heightRulerGroup = heightGroup;
+      wm.roomGroup.add(rulersGroup);
+    }
 
     const baseboardMat = new THREE.MeshStandardMaterial({
       color: 0xcbd5e1,
@@ -848,7 +853,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     });
     const baseboardH = 0.095;
 
-    walls.forEach((w) => {
+    (assumed?[]:walls).forEach((w) => {
       const dx = w.end[0] - w.start[0];
       const dz = w.end[1] - w.start[1];
       const len = Math.hypot(dx, dz);
@@ -1235,9 +1240,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
     }
 
     // Floor-level dashed distance line for selected object (or latest live object)
-    const distTarget =
-      visibleObjects.find((o) => o.id === selectedObjectId) ||
-      (isLive && visibleObjects.length > 0 ? visibleObjects[visibleObjects.length - 1] : undefined);
+    const distTarget = visibleObjects.find((o)=>o.id===selectedObjectId);
     if (distTarget) {
       const dist =
         typeof distTarget.distanceM === 'number' && Number.isFinite(distTarget.distanceM)
@@ -1268,7 +1271,7 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
       }
 
       const targetObjs = isLive
-        ? visibleObjects.slice(-2)
+        ? visibleObjects.filter(o=>o.id===selectedObjectId)
         : visibleObjects.filter((o) =>
             replayFrame < 0
               ? o.id === selectedObjectId
@@ -1454,8 +1457,10 @@ export const DualViewport3D: React.FC<DualViewport3DProps> = ({
                 : '认出目标后测算尺寸'
               : scan.structure.sizeSource === 'depth'
                 ? `${scan.structure.width} × ${scan.structure.depth} m · ${scan.objects.length} 物体`
-                : scan.structure.sizeSource==='tracking'?'移动跟踪 · 相对尺度':'转满一圈后测算尺寸'
-            : `${rightBadgeLabel} · ${scan.structure.width}m × ${scan.structure.depth}m${isObjectScan ? ` × 高${scan.structure.height}m` : ''}${sizeStatus?.unmeasured ? '（未测量）' : ''} · ${scan.objects.length} 物体`}
+                : scan.structure.sizeSource==='tracking'?'移动跟踪 · 相对尺度':'局部拟合 · 未标定'
+            : hasUnknownBounds(scan)
+              ? `${rightBadgeLabel} · 边界未定 · ${scan.objects.length} 物体`
+              : `${rightBadgeLabel} · ${scan.structure.width}m × ${scan.structure.depth}m${isObjectScan ? ` × 高${scan.structure.height}m` : ''}${sizeStatus?.unmeasured ? '（未测量）' : ''} · ${scan.objects.length} 物体`}
         </div>
         {onLocate && useSurface && <div className="measure-banner">{measureLabel || '轻触物体底部中心，在可见表面标记位置'}</div>}
         {measureMode && (

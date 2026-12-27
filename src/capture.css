@@ -1,0 +1,589 @@
+/* Capture is one uninterrupted camera image, with controls outside its coordinate system. */
+.field-studio .live-camera-pane {
+  background: radial-gradient(ellipse at 48% 36%, #192e47, #071120);
+  isolation: isolate;
+}
+.field-studio .live-picture {
+  overflow: hidden;
+}
+.field-studio .scan-reticle {
+  opacity: 0.37;
+  width: 44%;
+  height: 32%;
+}
+.field-studio .live-det-box.tracking-box {
+  border-radius: 5px;
+  border: 1.5px solid #5de7ef;
+  box-shadow:
+    0 0 0 1px #02183377,
+    inset 0 0 10px #44cdee22;
+  background: #23edfd09;
+  transition: none;
+  padding: 0;
+  touch-action: manipulation;
+}
+.tracking-box .box-tag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  max-width: 74px;
+  font-size: 11px;
+  padding: 3px 5px;
+  line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: 3px 0 4px;
+  background: #062439de;
+  color: #e6ffff;
+  pointer-events: none;
+}
+.tracking-box .box-tag.at-edge {
+  right: 0;
+  left: auto;
+}
+.field-studio .live-det-box.tracking-box[aria-pressed='true'] {
+  border-color: white;
+  box-shadow: 0 0 0 1px #3789fb;
+  background: #1577ff19;
+}
+.tracking-box[aria-pressed='true'] .box-tag {
+  background: #1362cf;
+}
+.field-studio .view-guide {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+.field-studio .live-compass-badge {
+  flex-direction: column;
+  font-size: 10px;
+  letter-spacing: 0.01em;
+  top: 10px;
+  left: 9px;
+  gap: 3px;
+  border: none;
+  background: #061123c4;
+  color: #ddedff;
+  padding: 6px;
+  border-radius: 13px;
+  white-space: nowrap;
+  line-height: 1.38;
+}
+.sector-dial {
+  width: 54px;
+  height: 54px;
+  margin-bottom: 2px;
+}
+.camera-controls {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: grid;
+  gap: 9px;
+  pointer-events: auto;
+}
+.studio .camera-controls button {
+  display: grid;
+  place-items: center;
+  color: white;
+  width: 36px;
+  height: 36px;
+  border: 1px solid #ffffff27;
+  background: #0b192fbf;
+  border-radius: 11px;
+  backdrop-filter: blur(8px);
+}
+.studio .camera-controls button[aria-pressed='true'] {
+  background: #164263cc;
+  color: #69e4ff;
+  border-color: #357399;
+}
+.capture-guidance {
+  color: var(--sub);
+  font-size: 12px;
+  background: var(--surface);
+  border-block: 1px solid var(--line);
+  line-height: 1.42;
+  min-height: 31px;
+  flex: none;
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 10px;
+}
+.capture-guidance.caution {
+  color: var(--warm);
+}
+.capture-guidance i {
+  display: inline-block;
+  flex: none;
+  background: var(--link);
+  height: 5px;
+  width: 5px;
+  border-radius: 50%;
+}
+.capture-guidance.caution i {
+  background: var(--warm);
+}
+.field-studio .live-stats-strip .range-state {
+  color: var(--link);
+}
+.field-studio .live-stats-strip {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.field-studio .live-3d-pane {
+  overflow: hidden;
+}
+.field-studio .live-floating-toggles {
+  top: 6px;
+  right: 7px;
+  left: auto;
+}
+.field-studio .live-floating-toggles button {
+  min-height: 30px;
+}
+.field-studio .dual-viewport.is-live .pane-badge {
+  max-width: calc(100% - 118px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.field-studio .live-parts {
+  padding: 6px 10px;
+  border-top: 1px solid var(--line);
+  scrollbar-width: none;
+}
+.field-studio .live-parts button {
+  font-size: 12px;
+  min-height: 31px;
+}
+.field-studio .live-action-bar {
+  border-top: 1px solid var(--line);
+}
+.field-studio .evidence-data {
+  display: flex;
+  gap: 9px;
+  flex: none;
+  align-items: center;
+  justify-content: flex-start;
+  min-height: 54px;
+  width: 100%;
+  background: var(--surface);
+  color: var(--fg);
+  border: none;
+  padding: 5px 13px 8px;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+.evidence-data img {
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex: none;
+  border: 1px solid var(--line);
+}
+.evidence-data span {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+.evidence-data span:last-of-type {
+  margin-left: auto;
+  text-align: right;
+  flex: none;
+}
+.evidence-data strong,
+.evidence-data small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.evidence-data strong {
+  font-size: 14px;
+  font-weight: 630;
+}
+.evidence-data small {
+  color: var(--sub);
+  font-size: 11px;
+}
+.evidence-data svg {
+  color: var(--link);
+  flex: none;
+}
+.field-studio .evidence-data.pending {
+  font-size: 12px;
+  color: var(--sub);
+  justify-content: center;
+  min-height: 36px;
+  padding: 5px;
+}
+.field-studio .evidence-caption {
+  position: absolute;
+  top: 9px;
+  left: 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--sub);
+  max-width: calc(100% - 58px);
+}
+.field-studio .evidence-caption span,
+.field-studio .evidence-caption button {
+  background: #07182ded;
+  color: #d8e8ff;
+  border: 1px solid #a0bfea38;
+  border-radius: 9px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 6px 8px;
+  line-height: 16px;
+  height: 30px;
+  font-size: 11px;
+}
+.field-studio .evidence-caption button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.evidence-caption button:before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 6px;
+  background: #4fe8db;
+}
+.field-studio .evidence-caption span {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--sub);
+}
+.comparison {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.cut-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--cut);
+  width: 2px;
+  transform: translateX(-1px);
+  background: linear-gradient(transparent 0%, #57d7f5 18%, #8deaff 79%, transparent 90%);
+  filter: drop-shadow(0 0 2px #112a42);
+}
+.cut-grip {
+  position: absolute;
+  top: 50%;
+  left: clamp(19px, var(--cut), 100% - 19px);
+  transform: translate(-50%, -50%);
+  width: 31px;
+  height: 31px;
+  display: grid;
+  place-items: center;
+  font: 650 17px system-ui;
+  letter-spacing: -0.5px;
+  border-radius: 50%;
+  border: 1px solid #7af5ff;
+  background: #12345e;
+  color: white;
+}
+.comparison input[type='range'] {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 46px;
+  width: 100%;
+  pointer-events: none;
+  cursor: ew-resize;
+  appearance: none;
+  opacity: 0;
+  margin: 0;
+  touch-action: none;
+}
+.comparison input::-webkit-slider-thumb {
+  pointer-events: auto;
+  appearance: none;
+  width: 38px;
+  height: 44px;
+}
+.comparison input::-moz-range-thumb {
+  pointer-events: auto;
+  width: 38px;
+  height: 44px;
+}
+.comparison:focus-within .cut-grip {
+  outline: 2px solid #5fffff;
+  outline-offset: 3px;
+}
+.field-studio .cad-stage[data-evidence] .cad-tools {
+  right: 10px;
+}
+.field-studio[data-enlarged='true'] .live-3d-pane {
+  display: none;
+}
+.field-studio[data-enlarged='true'] .live-camera-pane {
+  flex: 1;
+  max-width: none;
+}
+.field-studio[data-enlarged='true'] .live-split-body {
+  display: flex;
+  flex-direction: column;
+}
+@media (min-width: 901px), (orientation: landscape) and (max-height: 540px) {
+  .field-studio[data-enlarged='false'] .live-split-body {
+    display: grid;
+    grid-template-columns: clamp(290px, 37%, 650px) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .field-studio .live-camera-pane {
+    grid-area: 1/1;
+    max-width: none;
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+  }
+  .field-studio .capture-guidance {
+    grid-area: 2/1;
+  }
+  .field-studio .live-3d-pane {
+    grid-area: 1/2/3/3;
+  }
+}
+@media (max-width: 900px) and (orientation: portrait) {
+  .studio .field-studio[data-enlarged='false'] .live-camera-pane {
+    flex: 0 0 39%;
+  }
+  .field-studio .live-stats-strip {
+    gap: 9px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+  .field-studio .live-stats-strip span {
+    white-space: nowrap;
+    flex: none;
+  }
+  .field-studio .live-stats-strip span:nth-child(3) {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+@media (max-width: 370px) {
+  .field-studio .live-stats-strip {
+    gap: 6px;
+    font-size: 10px;
+  }
+  .field-studio .evidence-caption button,
+  .field-studio .evidence-caption span {
+    font-size: 10px;
+    padding: 5px;
+  }
+  .field-studio .evidence-data {
+    gap: 6px;
+    padding-inline: 9px;
+  }
+  .field-studio .live-view-toggle button {
+    padding-inline: 5px;
+  }
+  .field-studio .live-status-pill {
+    font-size: 11px;
+    padding-inline: 8px;
+  }
+  .sector-dial {
+    width: 43px;
+    height: 43px;
+  }
+}
+@media (max-height: 740px) and (orientation: portrait) {
+  .studio .field-studio[data-enlarged='false'] .live-camera-pane {
+    flex-basis: 35%;
+  }
+  .field-studio .solid-data.compact {
+    padding-block: 4px;
+  }
+  .field-studio .solid-data.compact .data-details {
+    display: none;
+  }
+  .field-studio .evidence-data {
+    min-height: 44px;
+    padding-block: 3px;
+  }
+  .field-studio .live-parts {
+    padding-block: 3px;
+  }
+  .field-studio .live-parts button {
+    min-height: 28px;
+    padding: 3px 7px;
+  }
+}
+@media (max-height: 540px) and (orientation: landscape) {
+  .field-studio .live-hud-bar {
+    flex-wrap: nowrap;
+    padding: 3px 7px;
+  }
+  .field-studio .live-stats-strip {
+    flex: 1;
+    min-width: 0;
+    flex-wrap: nowrap;
+    order: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .field-studio .live-stats-strip span:nth-child(3) {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .field-studio .live-3d-pane {
+    overflow: auto;
+  }
+  .field-studio .live-3d-pane .cad-stage,
+  .field-studio .live-3d-pane .dual-viewport {
+    min-height: 165px;
+  }
+  .field-studio .live-parts {
+    padding-block: 2px;
+  }
+  .field-studio .live-action-bar {
+    padding: 4px;
+  }
+  .field-studio .live-target-switch {
+    padding: 3px;
+  }
+  .field-studio .live-target-switch button,
+  .field-studio .live-ctrl-btn,
+  .field-studio .btn-primary.live-finish-btn {
+    min-height: 31px;
+  }
+  .field-studio .solid-data.compact,
+  .field-studio .evidence-data {
+    min-height: 40px;
+    padding-block: 3px;
+  }
+  .field-studio .evidence-data img {
+    width: 31px;
+    height: 31px;
+  }
+  .field-studio .solid-data.compact .data-details {
+    display: none;
+  }
+  .field-studio .solid-data.compact .data-measures {
+    margin: 3px 0;
+  }
+  .field-studio .solid-data.compact .data-measures b {
+    font-size: 16px;
+  }
+  .field-studio .capture-guidance {
+    font-size: 10px;
+    min-height: 24px;
+    padding: 4px;
+  }
+}
+@media (max-height: 430px) and (orientation: landscape) {
+  .field-studio .live-parts,
+  .field-studio .live-stats-strip .range-state {
+    display: none;
+  }
+  .field-studio .live-3d-pane .cad-stage {
+    min-height: 144px;
+  }
+  .field-studio .solid-data.compact {
+    display: none;
+  }
+}
+
+.field-studio .live-camera-pane[data-docked] .live-picture {
+  top: 44px;
+  width: min(100cqw, (100cqh - 44px) * var(--picture-aspect));
+  max-height: calc(100% - 44px);
+}
+.live-camera-pane[data-docked] .view-guide {
+  bottom: auto;
+  height: 44px;
+  background: #081426;
+  display: flex;
+  align-items: center;
+  padding: 0 9px;
+  justify-content: space-between;
+}
+.live-camera-pane[data-docked] .live-compass-badge {
+  position: static;
+  display: flex;
+  flex-direction: row;
+  gap: 9px;
+  padding: 0;
+  background: none;
+  font-size: 11px;
+}
+.live-camera-pane[data-docked] .sector-dial {
+  width: 39px;
+  height: 39px;
+  margin-bottom: 0;
+}
+.live-camera-pane[data-docked] .camera-controls {
+  position: static;
+  display: flex;
+}
+.field-studio[data-large-model='true'] .live-split-body {
+  display: flex;
+  flex-direction: column;
+}
+.field-studio[data-large-model='true'] .live-camera-pane {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-width: 0;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.field-studio[data-large-model='true'] .live-3d-pane {
+  flex: 1;
+}
+.field-studio .evidence-caption {
+  z-index: 1;
+}
+.field-studio .evidence-caption span {
+  pointer-events: none;
+}
+@media (max-width: 430px) {
+  .field-studio .cad-tools .iso-label {
+    display: none;
+  }
+  .field-studio .cad-tools,
+  .field-studio .cad-views {
+    gap: 1px;
+    padding: 3px;
+  }
+  .field-studio .cad-views button,
+  .field-studio .cad-tools button {
+    padding-inline: 6px;
+    min-width: 31px;
+  }
+  .field-studio .cad-views {
+    left: 7px;
+  }
+  .field-studio .cad-tools {
+    right: 7px;
+  }
+}
+@media (max-width: 350px) {
+  .field-studio .cad-views button,
+  .field-studio .cad-tools button {
+    font-size: 11px;
+    min-width: 29px;
+    padding-inline: 4px;
+  }
+}

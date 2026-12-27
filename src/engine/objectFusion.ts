@@ -34,6 +34,8 @@ export interface FusionOptions {
   /** When the camera walks around, headings do not identify an object but positions still do. */
   matchBy: 'bearing' | 'position';
   maxObjects?: number;
+  /** Never snap sightings to placeholder walls before a room has been measured. */
+  provisional?: boolean;
 }
 
 interface Interval {
@@ -204,7 +206,7 @@ function frontDistance(
   return { distance: guess ?? fromMap ?? 2.2, measured: false };
 }
 
-function placeSighting(s: Sighting, view: RecognizedView, viewIdx: number, room: RoomBox): Placed {
+function placeSighting(s: Sighting, view: RecognizedView, viewIdx: number, room: RoomBox, provisional = false): Placed {
   const { pose, aspect } = view;
   const { x, y, w, h } = s.box;
   const mid = direction(x + w / 2, y + h / 2, pose, aspect);
@@ -219,7 +221,7 @@ function placeSighting(s: Sighting, view: RecognizedView, viewIdx: number, room:
     max: direction(x + w / 2, y, pose, aspect).elevation,
   };
   // Depth networks see through glass and open doors, but the wall around them is known
-  const { distance, measured } = isWallOpening(s.category)
+  const { distance, measured } = !provisional && isWallOpening(s.category)
     ? { distance: hitWall([pose.position[0], pose.position[2]], mid.azimuth, room).distance, measured: true }
     : frontDistance(s, view, elevation);
   return {
@@ -486,7 +488,7 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
     accentColor,
   };
 
-  if (isWallOpening(category)) {
+  if (!options.provisional && isWallOpening(category)) {
     const { pose } = views[best.viewIdx];
     const range = options.matchBy === 'bearing' ? mergeAzimuth(agreeing) : best.azimuth;
     const spot = openingOnWall([pose.position[0], pose.position[2]], range, options.room);
@@ -544,7 +546,7 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
 
   return normalizeObjectCategoryAndSize({
     ...common,
-    position: [Number(x.toFixed(2)), tabletop ? 0.75 : category === 'ac' ? Number(bottom.toFixed(2)) : 0, Number(z.toFixed(2))],
+    position: [Number(x.toFixed(2)), tabletop ? 0.75 : category === 'ac' || isWallOpening(category) ? Number(bottom.toFixed(2)) : 0, Number(z.toFixed(2))],
     size: [Number(width.toFixed(2)), Number(height.toFixed(2)), def[2]],
     rotationY: Math.round((bearing - room.rotation) / (Math.PI / 2)) * (Math.PI / 2),
     supportSurface: tabletop ? 'tabletop' : 'floor',
@@ -560,7 +562,7 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
  */
 export function fuseSightings(views: RecognizedView[], options: FusionOptions, links?: WeakMap<Sighting,string>): FittedObject3D[] {
   const placed = views.map((view, i) =>
-    dropRepeats(view.sightings).map((s) => placeSighting(s, view, i, options.room))
+    dropRepeats(view.sightings).map((s) => placeSighting(s, view, i, options.room, options.provisional))
   );
   let clusters = buildClusters(placed, options);
   if (options.matchBy === 'bearing') {
@@ -578,5 +580,5 @@ export function fuseSightings(views: RecognizedView[], options: FusionOptions, l
     })
     .sort((a, b) => b.confidence - a.confidence || b.size[0] - a.size[0])
     .slice(0, options.maxObjects ?? 30);
-  return refineRoomLayout(objects, options.structure);
+  return refineRoomLayout(objects, options.structure, options.provisional);
 }

@@ -1,3 +1,4 @@
+import {visibleObservations, observedSectors} from './liveProjection';
 import {takeMask} from '../spatial/hull.js';
 import {extractProfile,profileScan} from '../spatial/profile';
 import {SpatialTracker,trackedDepth,scaleNotice,withNeighbourSamples} from '../spatial/tracker';
@@ -77,8 +78,7 @@ const MAX_TRAJECTORY = 240;
 const COVERAGE_BINS = 24; // 15° per bin across 360°
 const AI_FRAME_BINS = 48; // one stored depth frame per 7.5 deg of yaw
 const CAMERA_HEIGHT_M = 1.35;
-const STALE_OVERLAY_YAW_RAD = 22 * DEG;
-const CLOUD_REFRESH_MS = 900;
+const CLOUD_REFRESH_MS = 480;
 
 /** One picture per 22.5 deg of heading (and per up/down band) is kept for recognition. */
 const VIEW_SECTORS = 16;
@@ -213,8 +213,10 @@ export class LiveRoomMapper {
 
   private views: ViewSlot[] = [];
   private objects: FittedObject3D[] = [];
-  private overlays: LiveVlmOverlayItem[] = [];
-  private overlayYaw = 0;
+  private preview?: {pose: CameraPose;aspect:number};
+  private previewScale = 1;
+  private exportedPath?: CameraPose[];
+  private lastBox?: RoomSolution['box'];
   private links=new WeakMap<Sighting,string>();
   private outlines=new WeakMap<Sighting,FittedObject3D>();
   private recognitionInFlight = 0;
@@ -373,10 +375,6 @@ export class LiveRoomMapper {
         this.turnRateDps = this.turnRateDps * 0.5 + rate * 0.5;
       }
 
-      if (this.overlays.length && Math.abs(wrapAngle(this.yaw - this.overlayYaw)) > STALE_OVERLAY_YAW_RAD) {
-        this.overlays = [];
-      }
-
       const pose: CameraPose = {
         frameIndex: this.acceptedFrames,
         timestamp: now / 1000,
@@ -386,6 +384,8 @@ export class LiveRoomMapper {
         pitch: this.pitch,
         fovDeg,
       };
+      this.preview={pose,aspect};
+      this.previewScale=this.measured?.solution.viewScale??this.viewAngle.result()?.scale??this.previewScale;
       const flowMag = Math.hypot(flow.medianDx, flow.medianDy);
       const supported = tracked && withNeighbourSamples(tracked,this.recentViews,aspect,flowRgba,flowW,flowH);
       if(tracked){
@@ -413,7 +413,7 @@ export class LiveRoomMapper {
       if (!isStatic) {
         this.acceptedFrames++;
         this.lastAccepted = { yaw: this.yaw, pitch: this.pitch, x: this.posX, z: this.posZ };
-        this.markYawCoverage(this.yaw);
+        this.markYawCoverage(pose,aspect);
         this.appendTrajectoryPose(pose);
         this.maybeCaptureKeyframe(workCanvas, pose.frameIndex);
         if(tracked){
@@ -615,7 +615,7 @@ export class LiveRoomMapper {
   /** Full pictures take 5 MB each, too much for a phone to keep for a whole scan. */
   private releasePicture(v: ViewSlot): void {
     const isOver = (state: string) => state === 'done' || state === 'failed';
-    if (isOver(v.state) && (!this.isPan || isOver(v.depthState))) v.canvas.width = v.canvas.height = 0;
+    if (isOver(v.state) && (!this.isPan || !this.usesModels || isOver(v.depthState))) v.canvas.width = v.canvas.height = 0;
   }
 
   private canRecognize(v: ViewSlot): boolean {
@@ -689,13 +689,6 @@ export class LiveRoomMapper {
       v.state = 'done';
       this.consecutiveFailures = 0;
       this.rebuildObjects();
-      if (Math.abs(wrapAngle(this.yaw - v.pose.yaw)) <= STALE_OVERLAY_YAW_RAD) {
-        this.overlays = reply.sightings.map(s=>({
-          name:s.name,category:s.category,...s.box,note:s.note,
-          objectId:this.links.get(s),confidence:s.rawLabel==='geometry'?undefined:s.confidence
-        }));
-        this.overlayYaw = v.pose.yaw;
-      }
     } catch (err) {
       if (gen !== this.generation) return;
       this.lastError = err instanceof Error ? err.message : '识别请求失败';
@@ -911,7 +904,9 @@ export class LiveRoomMapper {
   private rebuildObjects(): void {
     if (this.isTargetScan) return;
     const views = this.views.filter((v) => v.reply).map((v) => this.toRecognizedView(v));
+    this.links=new WeakMap();
     this.objects = fuseSightings(views, {
+      provisional: this.isPan && !this.measured,
       room: this.solution.box,
       structure: this.structure,
       headingTolerance:
@@ -939,9 +934,28 @@ export class LiveRoomMapper {
     this.finishSignal?.();
   }
 
-  private markYawCoverage(yawRad: number): void {
-    const bin = yawBin(yawRad, COVERAGE_BINS);
-    for (const offset of [-1, 0, 1]) this.visitedBins.add((bin + offset + COVERAGE_BINS) % COVERAGE_BINS);
+  // The preview can follow the timestamp of each video frame without re-running
+  // object recognition or rebuilding the point cloud at the display rate.
+  public previewOverlays(captureTime?:number): LiveVlmOverlayItem[] {
+    const frame=this.preview;
+    if(!frame || !this.objects.length)return [];
+    let current=frame;
+    if(captureTime!==undefined && this.isPan && this.yawOrigin!==null){
+      const sensor=this.orientation.at(captureTime);
+      if(sensor?.yaw!=null){
+        const yaw=wrapAngle(sensor.yaw-this.yawOrigin);
+        current={...frame,pose:{...frame.pose,yaw,pitch:sensor.pitch}};
+      }
+    }
+    return visibleObservations({
+      current,views:this.views,objects:this.objects,links:this.links,
+      scale:this.isPan?this.previewScale:1,target:this.isTargetScan
+    });
+  }
+
+  private markYawCoverage(pose:CameraPose,aspect:number):void{
+    for(const bin of observedSectors(pose.yaw,pose.fovDeg,aspect,this.previewScale,COVERAGE_BINS))
+      this.visitedBins.add(bin);
   }
 
   private appendTrajectoryPose(pose: CameraPose): void {
@@ -949,6 +963,7 @@ export class LiveRoomMapper {
       this.trajectory = this.trajectory.filter((_, i) => i % 2 === 0);
     }
     this.trajectory.push(pose);
+    this.exportedPath=undefined;
   }
 
   private maybeCaptureKeyframe(canvas: HTMLCanvasElement, frameIdx: number): void {
@@ -970,18 +985,22 @@ export class LiveRoomMapper {
       (box.minZ + box.maxZ) / 2,
       0,
       1,
-      { maxHalfW: width / 2 + 0.25, maxHalfD: depth / 2 + 0.25, maxY: this.topY() }
+      this.structure.sizeSource === 'assumed'
+        ? { maxHalfW: 9, maxHalfD: 9, maxY: this.topY() }
+        : { maxHalfW: width / 2 + 0.25, maxHalfD: depth / 2 + 0.25, maxY: this.topY() }
     );
   }
 
   private exportTrajectory(): CameraPose[] {
     if (this.isTargetScan) return this.target?.trajectory ?? [];
     const { box } = this.solution;
+    if (this.exportedPath && this.lastBox===box)return this.exportedPath;
+    this.lastBox=box;
     const cos = Math.cos(box.rotation);
     const sin = Math.sin(box.rotation);
     const limX = this.structure.width / 2 - 0.35;
     const limZ = this.structure.depth / 2 - 0.35;
-    return this.trajectory.map((p) => {
+    return this.exportedPath = this.trajectory.map((p) => {
       const [x, y, z] = p.position;
       return {
         ...p,
@@ -1138,6 +1157,8 @@ export class LiveRoomMapper {
       return metric?[{...frame,pose:metric.pose,depthMap:metric.depth}]:[];
     }):this.walkFrames;
     result.surfaces=buildSurfaces(patches,this.structure,box.rotation,(box.minX+box.maxX)/2,(box.minZ+box.maxZ)/2);
+    // Saving a partial sweep must not bring back walls via a model's size guess.
+    if (this.visitedBins.size < COVERAGE_BINS) return result;
     return applyVlmRoomHint(result, averageRoomHint(replies.map((r) => r.roomHint)));
   }
 
@@ -1170,7 +1191,9 @@ export class LiveRoomMapper {
 
     this.views = [];
     this.objects = [];
-    this.overlays = [];
+    this.preview=undefined;
+    this.exportedPath=undefined;
+    this.previewScale=recallViewScale()?.scale??1;
     this.recognitionInFlight = 0;
     this.lastRecognitionAt = -Infinity;
     this.consecutiveFailures = 0;
@@ -1230,6 +1253,7 @@ export class LiveRoomMapper {
       vlmLastError: this.lastError,
       yawDeg: Math.round((this.yaw / DEG + 360) % 360),
       pitchDeg: Math.round(this.pitch / DEG),
+      coveredSectors: !this.isTargetScan&&this.isPan?[...this.visitedBins]:undefined,
       coveragePct: this.isTargetScan
         ? Math.min(100, Math.round(((this.target?.orbit ?? 0) / (Math.PI * 1.7)) * 100))
         : Math.min(100, Math.round((this.visitedBins.size / COVERAGE_BINS) * 100)),
@@ -1245,6 +1269,6 @@ export class LiveRoomMapper {
   }
 
   private emitUpdate(): void {
-    this.onUpdate({ scan: this.getCurrentScan(), stats: this.getStats(), overlays: this.overlays });
+    this.onUpdate({ scan: this.getCurrentScan(), stats: this.getStats(), overlays: this.previewOverlays() });
   }
 }

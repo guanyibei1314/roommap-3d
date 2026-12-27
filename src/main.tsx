@@ -9,6 +9,7 @@ import './studio.css';
 import './lobby.css';
 import './flow.css';
 import './motion.css';
+import './capture.css';
 
 // Paint the launcher before downloading the CAD engine. Warming its module doesn't mount a canvas.
 const loadWorkspace = () => import('./App');

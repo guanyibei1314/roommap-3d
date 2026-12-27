@@ -1,3 +1,4 @@
+import { hasUnknownBounds } from '../engine/roomSize';
 import React, { useState } from 'react';
 import { Ruler } from 'lucide-react';
 import {
@@ -42,9 +43,9 @@ export function RoomSizeEditor({ scan, onCalibrate }: RoomSizeEditorProps) {
             className="btn-export"
             onClick={() =>
               setDraft({
-                width: String(structure.width),
-                depth: String(structure.depth),
-                height: String(structure.height),
+                width: hasUnknownBounds(scan) ? '' : String(structure.width),
+                depth: hasUnknownBounds(scan) ? '' : String(structure.depth),
+                height: hasUnknownBounds(scan) ? '' : String(structure.height),
               })
             }
           >

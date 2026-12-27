@@ -1,3 +1,4 @@
+import { hasUnknownBounds } from './engine/roomSize';
 import { ThemeButton, Emblem } from './components/Experience';
 import type { Intent } from './components/Welcome';
 import {PanelTabs,Projects,Exports,type Tab} from './components/Inspector';
@@ -130,7 +131,8 @@ export function App({lobby,command,onHome,savedScans,setSavedScans}:WorkspacePro
   useEffect(()=>{setLocating(false);setMeasureMode(false);setReference(null)},[activeScan.id]);
   const [measureMode, setMeasureMode] = useState(false);
   const [reference,setReference]=useState<number|null>(null);
-  const tracked=activeScan.structure.sizeSource==='tracking'||(activeScan.structure.sizeSource==='reference'&&!!activeScan.surfaces?.length&&!activeScan.structure.walls.length);
+  const partial = hasUnknownBounds(activeScan);
+  const tracked=!partial && (activeScan.structure.sizeSource==='tracking'||(activeScan.structure.sizeSource==='reference'&&!!activeScan.surfaces?.length&&!activeScan.structure.walls.length));
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null);
@@ -509,12 +511,13 @@ export function App({lobby,command,onHome,savedScans,setSavedScans}:WorkspacePro
             {!selected.manualPoint&&<button title="选中实体 · 毫米 · Z 轴向上 · 多部件不布尔合并" onClick={()=>runExport('STL',()=>exportSolidSTL(selected))}><Download size={14}/>导出 STL</button>}
           </div>}
           <div className="inspector-section summary-card">
+            {partial ? <div className="meta-line"><span>局部建图 · 房间边界待确认</span></div> :
             <div className="meta-line">
               <span>{activeScan.structure.width}m × {activeScan.structure.depth}m × {activeScan.structure.height}m</span>
               {!tracked && activeScan.structure.kind !== 'object' && (
                 <span>{(activeScan.structure.width * activeScan.structure.depth).toFixed(1)} m²</span>
               )}
-            </div>
+            </div>}
             {activeScan.scaleReport&&<div className="met-report">比例 × {+activeScan.scaleReport.factor.toFixed(5)} · {activeScan.scaleReport.samples.some(x=>x.verify)?'复核差 '+activeScan.scaleReport.samples.filter(x=>x.verify).map(x=>x.error.toFixed(2)+' mm').join(' / '):'未独立复核'}</div>}
             {activeScan.paper&&<div className="met-report">{activeScan.paper.example?'合成示例':'纸面估算'} · 原始外框 {activeScan.paper.size.join(' × ')} mm · {activeScan.paper.check?'复核差 '+(activeScan.paper.check.read-activeScan.paper.check.known).toFixed(2)+' mm':'未独立复核'}</div>}
             {activeScan.structure.sizeSource==='design'?<div className="met-report">{activeScan.summary}</div>:tracked?<div className="room-size-status warn">
