@@ -1,3 +1,4 @@
+import { errorText, logEvent } from './log';
 import type { ScanSettings } from '../types';
 import { MODEL_PROXY_PREFIX } from '../../shared/modelFiles.js';
 import {
@@ -104,16 +105,18 @@ export function loadModel(
 
   s.state = 'loading';
   s.progress = 0;
+  const startedAt = Date.now();
   s.loading = call('load', { kind, hosts: modelHosts(settings.mirror) }, [], (pct) => {
     s.progress = pct;
     onProgress?.(pct);
   })
     .then(() => {
       s.state = 'ready';
+      logEvent('info', 'model_loaded', { model: kind, ms: Date.now() - startedAt });
       return true;
     })
     .catch((err) => {
-      console.warn(`Model "${kind}" failed to load:`, err);
+      logEvent('warn', 'model_failed', { model: kind, ms: Date.now() - startedAt, message: errorText(err) });
       s.state = 'failed';
       s.failedAt = Date.now();
       return false;

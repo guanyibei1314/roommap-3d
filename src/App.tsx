@@ -55,6 +55,7 @@ const HullModal = lazy(() => import('./components/HullModal'));
 
 const PartStudio=lazy(()=>import('./components/PartStudio'));
 const ScaleDialog=lazy(()=>import('./components/ScaleDialog').then(m=>({default:m.ScaleDialog})));
+import { errorText, logEvent } from './engine/log';
 import './metric.css';
 
 const SETTINGS_KEY = 'roommap3d_settings_v2';
@@ -65,8 +66,10 @@ const DEFAULT_SETTINGS: ScanSettings = {
   liveTarget: 'room',
   keyframeCount: 12,
   mirror: 'auto',
+  // On by default: the cloud model recognises furniture far better than the one on the phone.
+  // A browser where it was switched off keeps that choice.
   vlm: {
-    enabled: false,
+    enabled: true,
     provider: 'builtin',
     apiKey: '',
     baseUrl: '',
@@ -222,7 +225,7 @@ export function App({lobby,command,onHome,savedScans,setSavedScans}:WorkspacePro
     if(result.isDemo){ feedback('示例已载入');return }
     feedback('保存到本机','wait');
     try { await saveScanToLocal(result);feedback('已保存到本机') }
-    catch { feedback('本地存储不足，结果仍在当前页面，请先导出。','error');return; }
+    catch (e) { logEvent('error','save_failed',{message:errorText(e)});feedback('本地存储不足，结果仍在当前页面，请先导出。','error');return; }
     setSavedScans(list=>[summaryOf(result),...list.filter(r=>r.id!==result.id)]);
   };
 

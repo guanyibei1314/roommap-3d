@@ -13,6 +13,7 @@ import { loadModel, runDepth, runDetector } from './inference';
 import type { DepthOutput } from './inferenceProtocol';
 import { PAN_CLOCKWISE, verticalFovDeg, yawDeltaFromFlow, lensHeight } from './panGeometry';
 import { ASSUMED_ROOM, metricDepthFromRoom } from './roomSolver';
+import { errorText, logEvent } from './log';
 import { isCloudVlmConfigured } from './vlmRequest';
 
 export interface FrameVisionResult {
@@ -764,7 +765,7 @@ export async function processKeyframesVision(
       try {
         ai = toDepthResult(await runDepth(fullCanvas, aspect), pose, aspect, 192);
       } catch (e) {
-        console.warn('Depth inference failed on frame', i, e);
+        logEvent('warn', 'depth_failed', { frame: i, message: errorText(e) });
       }
     }
     const depthWidth = ai?.width ?? flowW;
@@ -786,7 +787,7 @@ export async function processKeyframesVision(
       try {
         detections = await detectFurniture(fullCanvas, i);
       } catch (e) {
-        console.warn('Object detection failed on frame', i, e);
+        logEvent('warn', 'recognition_failed', { by: 'phone', frame: i, message: errorText(e) });
       }
     } else if (!cloudVlmActive && !walk) {
       detections = detectForegroundClustersFromDepth(fullCanvas, depthMap, depthWidth, depthHeight, i);

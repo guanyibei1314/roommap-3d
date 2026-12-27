@@ -60,6 +60,7 @@ app.get('/api/health', (_req, res) => {
  * Locally in Express, falls back to GEMINI_API_KEY / OPENAI_API_KEY env vars or request apiKey.
  */
 app.post('/api/vlm-identify', async (req, res) => {
+  const startedAt = Date.now();
   try {
     const { provider, apiKey, baseUrl, model, frameBase64, knownObjects, scene } = req.body ?? {};
     if (!frameBase64 || typeof frameBase64 !== 'string') {
@@ -104,10 +105,28 @@ app.post('/api/vlm-identify', async (req, res) => {
     const run = effectiveProvider === 'gemini' ? runGeminiVlm : runOpenAiCompatibleVlm;
     const { rawText, model: usedModel } = await run({ ...request, prompt, image });
     const parsed = requireParsedReply(extractJsonObject(rawText));
-    return res.json(task.normalize(parsed, effectiveProvider, usedModel));
+    const reply = task.normalize(parsed, effectiveProvider, usedModel);
+    console.log(
+      JSON.stringify({
+        event: 'vlm_identify_ok',
+        provider: effectiveProvider,
+        model: usedModel,
+        ms: Date.now() - startedAt,
+        objects: reply.objects?.length ?? 0,
+        imageKb: Math.round((image.cleanBase64.length * 0.75) / 1024),
+      })
+    );
+    return res.json(reply);
   } catch (err) {
-    console.error('VLM identify error:', err);
     const status = Number.isInteger(err?.status) ? err.status : 500;
+    console.error(
+      JSON.stringify({
+        event: 'vlm_identify_error',
+        status,
+        ms: Date.now() - startedAt,
+        message: err instanceof Error ? err.message : String(err),
+      })
+    );
     res.status(status).json({ error: err instanceof Error ? err.message : 'VLM 请求失败' });
   }
 });

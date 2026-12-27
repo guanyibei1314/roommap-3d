@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { dominantColors } from '../src/engine/objectColor';
 import { furnitureInFrame, fuseSightings, type RecognizedView } from '../src/engine/objectFusion';
 import type { Sighting } from '../src/engine/recognition';
-import { createDefaultRoomStructure, DEFAULT_DIMS, refineRoomLayout } from '../src/engine/roomFitter';
+import { countFloorOverlaps, createDefaultRoomStructure, DEFAULT_DIMS, refineRoomLayout, resizeScan } from '../src/engine/roomFitter';
 import { ASSUMED_ROOM } from '../src/engine/roomSolver';
 import type { FittedObject3D, ObjectCategory } from '../src/types';
 
@@ -194,5 +194,50 @@ describe('room layout', () => {
     );
     expect(table.position).toEqual([0.3, 0, 0.2]);
     expect(plant.position).toEqual([1.2, 0, -0.6]);
+  });
+
+  test('while the walls are unknown, furniture moves apart but keeps its size, direction and place outside the assumed room', () => {
+    const seenPieces = [
+      piece('双人床', 'bed', -0.6, -0.4),
+      piece('书桌', 'desk', 0.2, -0.9),
+      piece('办公椅', 'chair', 0.1, -0.3),
+      piece('衣柜', 'wardrobe', -1, 0.6),
+      piece('沙发', 'sofa', 5, -4),
+    ];
+    const before = structuredClone(seenPieces);
+    expect(countFloorOverlaps(before)).toBeGreaterThan(0);
+    const out = refineRoomLayout(seenPieces, createDefaultRoomStructure(), true);
+    expect(countFloorOverlaps(out)).toBe(0);
+    expect(out.map((o) => [o.size, o.rotationY])).toEqual(before.map((o) => [o.size, o.rotationY]));
+    expect(out[4].position).toEqual([5, 0, -4]);
+    for (const o of out) expect(o.position.every(Number.isFinite)).toBe(true);
+  });
+
+  test('a box measured by hand stays put and the rest makes room, also after the room is resized', () => {
+    const box: FittedObject3D = {
+      ...piece('方体 1', 'object', 0.4, 0.3),
+      size: [1.234, 0.8, 0.567],
+      rotationY: 0.4,
+      boxReading: { reference: { axis: 'width', mm: 1234 }, residualPx: 0, sensitivityPct: 1 },
+    };
+    const place = structuredClone(box);
+    for (const provisional of [true, false]) {
+      const out = refineRoomLayout(
+        [piece('双人床', 'bed', 0.3, 0.2), structuredClone(box), piece('书桌', 'desk', 0.5, 0.4)],
+        createDefaultRoomStructure(5, 5, 2.7),
+        provisional
+      );
+      expect(countFloorOverlaps(out)).toBe(0);
+      expect(out.find((o) => o.boxReading)).toEqual(place);
+    }
+    const scan = {
+      structure: createDefaultRoomStructure(5, 5, 2.7),
+      objects: [piece('双人床', 'bed', 0.3, 0.2), structuredClone(box)],
+      trajectory: [],
+      pointCloud: { positions: new Float32Array(), colors: new Float32Array(), frameIndices: new Uint16Array(), count: 0 },
+    };
+    const resized = resizeScan(scan, { width: 4.5 }, 'user');
+    expect(countFloorOverlaps(resized.objects)).toBe(0);
+    expect(resized.objects.find((o) => o.boxReading)!.size).toEqual(box.size);
   });
 });

@@ -13,6 +13,7 @@ import {
 import { ASSUMED_ROOM, metricDepthFromRoom, partialDepth, type DepthFrame } from './roomSolver';
 import { sampleObjectColors } from './objectColor';
 import { cropBoxFromCanvas, loadImageToCanvas, type FrameVisionResult } from './visionAI';
+import { errorText, logEvent } from './log';
 import { isCloudVlmConfigured } from './vlmRequest';
 import { VoxelPointCloud } from './voxelCloud';
 
@@ -92,7 +93,7 @@ async function recognizeFrames(
         message: `正在逐张识别家具 ${replies.size}/${asked}...`,
       });
     } catch (err) {
-      console.warn('Recognition failed on frame', fr.keyframe.index, err);
+      logEvent('warn', 'recognition_failed', { by: 'cloud', frame: fr.keyframe.index, message: errorText(err) });
       error = err instanceof Error ? err.message : '云端识别请求失败';
       // The service is evidently down; do not make the user wait for the rest
       if (++failures >= 3 && replies.size === 0) queue.length = 0;

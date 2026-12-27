@@ -38,6 +38,8 @@ export interface FusionOptions {
   maxObjects?: number;
   /** Never snap sightings to placeholder walls before a room has been measured. */
   provisional?: boolean;
+  /** Changes the list after sightings are merged, before every piece gets its own place. */
+  beforeLayout?: (objects: FittedObject3D[]) => FittedObject3D[];
 }
 
 interface Interval {
@@ -592,5 +594,5 @@ export function fuseSightings(views: RecognizedView[], options: FusionOptions, l
     })
     .sort((a, b) => b.confidence - a.confidence || b.size[0] - a.size[0])
     .slice(0, options.maxObjects ?? 30);
-  return refineRoomLayout(objects, options.structure, options.provisional);
+  return refineRoomLayout(options.beforeLayout?.(objects) ?? objects, options.structure, options.provisional);
 }

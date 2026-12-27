@@ -1,3 +1,5 @@
+import { errorText, logEvent } from '../engine/log';
+import { isCloudVlmConfigured } from '../engine/vlmRequest';
 import {TrackingBoxes,ViewGuide,EvidenceData} from './LiveEvidence';
 import {coverageHint} from '../engine/liveProjection';
 import {ask,feedback} from '../experience';
@@ -182,6 +184,8 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
       }
 
       streamRef.current = stream;
+      const { width, height, frameRate } = stream.getVideoTracks()[0]?.getSettings() ?? {};
+      logEvent('info', 'camera_ready', { width, height, frameRate: frameRate && Math.round(frameRate) });
       setCameraState('ready');
       setIsScanning(true);
 
@@ -198,6 +202,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
         err instanceof Error && err.message
           ? err.message
           : '未检测到摄像头或权限未开启';
+      logEvent('error', 'camera_failed', { message: errorText(err) });
       setCameraState('error');
       setCameraError(`无法打开后置摄像头（${reason}）。请允许相机权限，或使用下方「模拟演示流」/「上传视频」。`);
       setIsScanning(false);
@@ -230,6 +235,12 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
       setOverlays(update.overlays);
     });
     mapperRef.current = mapper;
+    logEvent('info', 'scan_opened', {
+      target: settings.liveTarget,
+      motion: settings.scanMotion,
+      mode: settings.mode,
+      cloud: isCloudVlmConfigured(settings.vlm),
+    });
     setLiveScan(mapper.getCurrentScan());
 
     startCamera();
@@ -347,8 +358,9 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
         await mapper.ingestFrame(source, capturedAt);
         const budget=Math.min(360,Math.max(125,(performance.now()-start)*3.5));
         if(cameraState!=='sim')interval=interval*.75+budget*.25;
-      } catch {
-        // swallow single frame error so live stream stays resilient
+      } catch (err) {
+        // One bad frame must not stop the scan
+        logEvent('warn', 'frame_failed', { message: errorText(err) });
       } finally {
         inFlightRef.current = false;
       }
@@ -478,6 +490,9 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
       if (mapperRef.current !== mapper) return;
       onComplete(cameraState==='sim'?{...result,isDemo:true,title:'模拟扫描 · '+timeTag}:result);
       onClose();
+    } catch (err) {
+      logEvent('error', 'finish_failed', { message: errorText(err) });
+      if (mountedRef.current) feedback('保存失败，请再点一次「完成并保存」', 'error');
     } finally {
       setFinishing(null);
     }

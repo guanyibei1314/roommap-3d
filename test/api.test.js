@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import worker from '../worker/index.js';
@@ -135,6 +135,22 @@ describe('cloudflare worker', () => {
     expect(r.status).toBe(200);
     expect(r.json.objects).toHaveLength(1);
     expect(r.models).toEqual(['@cf/google/gemma-4-26b-a4b-it']);
+  });
+
+  test('logs how each recognition went, without the picture or the key', async () => {
+    const [ok, failed] = [spyOn(console, 'log'), spyOn(console, 'error')].map((s) => s.mockImplementation(() => {}));
+    try {
+      await run({ body: { frameBase64: 'QUJD'.repeat(1024) } });
+      await run({ reply: 'no json here', body: { frameBase64: 'QUJD'.repeat(1024) } });
+      expect(JSON.parse(ok.mock.calls[0][0])).toMatchObject({
+        event: 'vlm_identify_ok', provider: 'builtin', model: '@cf/google/gemma-4-26b-a4b-it', objects: 1, imageKb: 3,
+      });
+      expect(JSON.parse(failed.mock.calls.at(-1)[0])).toMatchObject({ event: 'vlm_identify_error', status: 502 });
+      expect(JSON.stringify([...ok.mock.calls, ...failed.mock.calls])).not.toContain('QUJDQUJD');
+    } finally {
+      ok.mockRestore();
+      failed.mockRestore();
+    }
   });
 
   test('blocks cross-site, rate-limited and malformed calls before running the model', async () => {

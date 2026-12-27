@@ -44,6 +44,7 @@ import {
   fuseDepthFrame,
   visibleTopY,
   type MeasuredRoom,
+  countFloorOverlaps,
 } from './roomFitter';
 import {
   ASSUMED_ROOM,
@@ -67,6 +68,7 @@ import {
   toDepthResult,
   toGrayscale,
 } from './visionAI';
+import { errorText, logEvent } from './log';
 import { isCloudVlmConfigured, QuotaUsedUpError } from './vlmRequest';
 import { sampleObjectColors } from './objectColor';
 import { VoxelPointCloud } from './voxelCloud';
@@ -367,6 +369,7 @@ export class LiveRoomMapper {
         }catch(e){
           if(gen!==this.generation||this.finishing)return;
           this.trackingHint=String(e);
+          logEvent('warn','tracking_failed',{message:errorText(e)});
           this.emitUpdate();return;
         }
         if(!tracked){this.emitUpdate();return}
@@ -682,6 +685,8 @@ export class LiveRoomMapper {
     v.state = 'running';
     v.attempts++;
     this.recognitionInFlight++;
+    const startedAt = nowMs();
+    const by = this.useCloud ? 'cloud' : 'phone';
     try {
       const reply = await this.askForContents(v);
       if (gen !== this.generation) return;
@@ -694,9 +699,23 @@ export class LiveRoomMapper {
       v.state = 'done';
       this.consecutiveFailures = 0;
       this.rebuildObjects();
+      logEvent('info', 'recognized', {
+        by,
+        frame: v.frameIdx,
+        ms: Math.round(nowMs() - startedAt),
+        found: reply.sightings.length,
+        guessed: reply.sightings.filter((s) => s.rawLabel === 'geometry').length || undefined,
+      });
     } catch (err) {
       if (gen !== this.generation) return;
       this.lastError = err instanceof Error ? err.message : '识别请求失败';
+      logEvent('warn', err instanceof QuotaUsedUpError ? 'cloud_used_up' : 'recognition_failed', {
+        by,
+        frame: v.frameIdx,
+        attempt: v.attempts,
+        ms: Math.round(nowMs() - startedAt),
+        message: errorText(err),
+      });
       if (err instanceof QuotaUsedUpError && this.usesModels && !this.isTargetScan) {
         this.cloudUsedUp = true;
         this.useCloud = false;
@@ -769,7 +788,7 @@ export class LiveRoomMapper {
       }
     } catch (err) {
       if (gen !== this.generation) return;
-      console.warn('Depth inference failed:', err);
+      logEvent('warn', 'depth_failed', { frame: frameIdx, message: errorText(err) });
       if (slot) slot.depthState = 'failed';
     } finally {
       if (gen === this.generation) this.depthInFlight = false;
@@ -833,7 +852,7 @@ export class LiveRoomMapper {
       const input = frames.map((f) => ({ ...f, furniture: furnitureInFrame(f, recognized) }));
       return acceptRoomSolution(await solveRoomInBackground(input, this.viewAngle.result() ?? recallViewScale()));
     } catch (err) {
-      console.warn('Room measurement failed:', err);
+      logEvent('warn', 'room_failed', { message: errorText(err) });
       return null;
     }
   }
@@ -906,7 +925,7 @@ export class LiveRoomMapper {
       this.objects = [this.target.object];
       this.cloudDirty = true;
     } catch (err) {
-      console.warn('Target measurement failed:', err);
+      logEvent('warn', 'target_failed', { message: errorText(err) });
     }
   }
 
@@ -950,11 +969,16 @@ export class LiveRoomMapper {
       headingTolerance:
         this.yawOrigin === null ? FLOW_HEADING_TOLERANCE : GYRO_HEADING_TOLERANCE,
       matchBy: this.isPan ? 'bearing' : 'position',
+      beforeLayout: (objects) => this.withOwnShapes(objects, views),
     },this.links);
+  }
+
+  /** Traced outlines and measured boxes replace what was recognised, so the layout reckons with them. */
+  private withOwnShapes(objects: FittedObject3D[], views: RecognizedView[]): FittedObject3D[] {
     for(const view of views)for(const s of view.sightings){
       const shape=this.outlines.get(s);
       if(!shape)continue;
-      const obj=this.objects.find(o=>o.id===this.links.get(s)&&o.rawLabel==='geometry');
+      const obj=objects.find(o=>o.id===this.links.get(s)&&o.rawLabel==='geometry');
       if(!obj||obj.surface)continue;
       obj.surface=shape.surface;
       const k=obj.size[1]/shape.size[1];
@@ -965,10 +989,11 @@ export class LiveRoomMapper {
     // late recognition changes the room frame or cluster identifiers.
     for(const [id,lock] of this.boxLocks){
       const aliases=new Set([id,...lock.sources.map(s=>this.links.get(s)).filter((v):v is string=>!!v)]);
-      this.objects=this.objects.filter(o=>!aliases.has(o.id));
+      objects=objects.filter(o=>!aliases.has(o.id));
       for(const v of views)for(const s of v.sightings)if(aliases.has(this.links.get(s)??''))this.links.set(s,id);
-      this.objects.push(placeMeasured(lock,this.solution.box));
+      objects.push(placeMeasured(lock,this.solution.box));
     }
+    return objects;
   }
 
   /** Continues whatever is left to do after a background result came in. */
@@ -1139,6 +1164,7 @@ export class LiveRoomMapper {
     skip: AbortSignal
   ): Promise<RoomScanResult> {
     const gen = this.generation;
+    const startedAt = nowMs();
     this.finishing = true;
     for (const v of this.views) v.retryAt = 0;
     const deadline = nowMs() + FINISH_TIMEOUT_MS;
@@ -1161,14 +1187,36 @@ export class LiveRoomMapper {
 
     if (this.isTargetScan) {
       await this.solveTargetNow();
-      return this.buildResult(title);
+      return this.logFinish(this.buildResult(title), startedAt, skip.aborted);
     }
     const viewScale = this.viewAngle.result();
     if (viewScale) rememberViewScale(viewScale);
     const room = await this.solveRoom(this.sortedAiFrames());
     if (room ?? this.measured) this.applyRoom((room ?? this.measured)!, 1);
     else this.rebuildObjects();
-    return this.buildResult(title);
+    return this.logFinish(this.buildResult(title), startedAt, skip.aborted);
+  }
+
+  private logFinish(result: RoomScanResult, startedAt: number, skipped: boolean): RoomScanResult {
+    const { structure, objects, pointCloud } = result;
+    // A walk gives a relative scale at best
+    const measured = this.isTargetScan ? Boolean(this.target) : this.isPan ? Boolean(this.measured) : undefined;
+    const { coveragePct, pendingViews, viewCount } = this.getStats();
+    logEvent(measured === false ? 'warn' : 'info', 'scan_finished', {
+      ms: Math.round(nowMs() - startedAt),
+      skipped,
+      frames: this.acceptedFrames,
+      views: viewCount,
+      unrecognized: pendingViews,
+      coverage: coveragePct,
+      measured,
+      // Otherwise these are only the assumed room
+      ...(measured && { width: structure.width, depth: structure.depth, height: structure.height }),
+      objects: objects.length,
+      overlaps: countFloorOverlaps(objects),
+      points: pointCloud.count,
+    });
+    return result;
   }
 
   private buildResult(title: string): RoomScanResult {
