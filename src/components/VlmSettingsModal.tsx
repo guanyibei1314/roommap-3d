@@ -4,14 +4,69 @@ import React, { useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  ClipboardCopy,
   Cloud,
+  Download,
   Globe,
   KeyRound,
+  ScrollText,
   ShieldCheck,
   Sliders,
+  Trash2,
   X,
 } from 'lucide-react';
+import { clearLog, formatLog, readLog } from '../engine/log';
+import { feedback } from '../experience';
 import type { ScanSettings } from '../types';
+
+function saveLogFile() {
+  const url = URL.createObjectURL(new Blob([formatLog()], { type: 'text/plain;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `roommap-log-${new Date().toISOString().slice(0, 19).replace(/:/g, '')}.txt`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function LogSection() {
+  const [count, setCount] = useState(() => readLog().length);
+  const problems = readLog().filter((e) => e.level !== 'info').length;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(formatLog());
+      feedback('日志已复制');
+    } catch {
+      feedback('无法复制，请改用导出', 'error');
+    }
+  };
+  return (
+    <div className="settings-section">
+      <div className="sec-title">
+        <ScrollText size={15} /> 诊断日志：{count} 条{problems > 0 && `，其中 ${problems} 条异常`}
+      </div>
+      <p className="hint">记录扫描、识别耗时和出错原因，只存在本机，不含画面和密钥。遇到问题时可导出反馈。</p>
+      <div className="log-actions">
+        <button type="button" className="btn-secondary" disabled={!count} onClick={saveLogFile}>
+          <Download size={14} /> 导出
+        </button>
+        <button type="button" className="btn-secondary" disabled={!count} onClick={copy}>
+          <ClipboardCopy size={14} /> 复制
+        </button>
+        <button
+          type="button"
+          className="btn-ghost"
+          disabled={!count}
+          onClick={() => {
+            clearLog();
+            setCount(0);
+          }}
+        >
+          <Trash2 size={14} /> 清空
+        </button>
+      </div>
+    </div>
+  );
+}
 
 interface VlmSettingsModalProps {
   open: boolean;
@@ -101,7 +156,7 @@ export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
             </label>
           </div>
 
-          <p className="hint">开启后会将选中画面发送到识别服务。关闭时在本机处理。</p>
+          <p className="hint">默认开启，扫描时会将选中画面发送到识别服务。关闭后画面只在本机处理，能认出的家具较少。</p>
           {settings.vlm.enabled && (
             <div className="vlm-fields">
               {/* Built-in default option card */}
@@ -273,6 +328,8 @@ export const VlmSettingsModal: React.FC<VlmSettingsModalProps> = ({
             </button>
           </div>
         </div>
+
+        <LogSection />
 
         <div className="modal-footer">
           <button className="btn-primary" onClick={onClose}>

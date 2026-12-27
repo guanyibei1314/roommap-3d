@@ -15,7 +15,10 @@ import {
 import type { PipelineProgress, RawKeyframe, RoomScanResult, ScanSettings } from '../types';
 import { extractKeyframesFromPhotos, extractKeyframesFromVideo } from '../engine/videoExtractor';
 import { processKeyframesVision } from '../engine/visionAI';
+import { errorText, logEvent } from '../engine/log';
 import { reconstructAndFitRoom } from '../engine/reconstruct';
+import { countFloorOverlaps } from '../engine/roomFitter';
+import { isCloudVlmConfigured } from '../engine/vlmRequest';
 import { cameraAnglesFromOrientation } from '../engine/deviceOrientation';
 
 interface ScanModalProps {
@@ -168,6 +171,8 @@ export const ScanModal: React.FC<ScanModalProps> = ({
     setProcessing(true);
     setError(null);
 
+    const startedAt = Date.now();
+    logEvent('info', 'import_start', { pictures: keyframes.length, motion: settings.scanMotion, cloud: isCloudVlmConfigured(settings.vlm) });
     try {
       const { frames, pipelineMode } = await processKeyframesVision(
         keyframes,
@@ -201,11 +206,20 @@ export const ScanModal: React.FC<ScanModalProps> = ({
         message: '3D 房间地图构建完成！',
       });
 
+      logEvent(result.vlmError ? 'warn' : 'info', 'import_finished', {
+        ms: Date.now() - startedAt,
+        size: result.structure.sizeSource,
+        objects: result.objects.length,
+        overlaps: countFloorOverlaps(result.objects),
+        points: result.pointCloud.count,
+        message: result.vlmError,
+      });
       stopCamera();
       setCapturedFrames([]);
       onScanComplete(result);
       onClose();
     } catch (e) {
+      logEvent('error', 'import_failed', { step: 'reconstruct', message: errorText(e) });
       setError(e instanceof Error ? e.message : '重建失败，请重试');
     } finally {
       setProcessing(false);
@@ -235,6 +249,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
       await runFullPipeline(keyframes);
     } catch (err) {
       extraction.current=null;
+      if(!controller.signal.aborted)logEvent('error','import_failed',{step:'video',message:errorText(err)});
       setError(controller.signal.aborted?null:err instanceof Error ? err.message : '视频解析失败');
       setProcessing(false);
     }
@@ -256,6 +271,7 @@ export const ScanModal: React.FC<ScanModalProps> = ({
       );
       await runFullPipeline(keyframes);
     } catch (err) {
+      logEvent('error', 'import_failed', { step: 'photos', message: errorText(err) });
       setError(err instanceof Error ? err.message : '照片处理失败');
       setProcessing(false);
     }

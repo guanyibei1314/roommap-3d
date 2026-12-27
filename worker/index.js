@@ -257,12 +257,14 @@ export default {
         return jsonResponse({ error: 'Method Not Allowed' }, 405);
       }
 
+      const startedAt = Date.now();
       try {
         if (env.VLM_RATE_LIMITER) {
           const { success } = await env.VLM_RATE_LIMITER.limit({
             key: request.headers.get('CF-Connecting-IP') || 'unknown',
           });
           if (!success) {
+            console.warn(JSON.stringify({ event: 'vlm_identify_rate_limited' }));
             return jsonResponse({ error: '识别请求过于频繁，请稍后再试' }, 429, { 'Retry-After': '60' });
           }
         }
@@ -305,13 +307,25 @@ export default {
         }
 
         requireParsedReply(parsed);
-        return jsonResponse(task.normalize(parsed, effectiveProvider, usedModel));
+        const reply = task.normalize(parsed, effectiveProvider, usedModel);
+        console.log(
+          JSON.stringify({
+            event: 'vlm_identify_ok',
+            provider: effectiveProvider,
+            model: usedModel,
+            ms: Date.now() - startedAt,
+            objects: reply.objects?.length ?? 0,
+            imageKb: Math.round((image.cleanBase64.length * 0.75) / 1024),
+          })
+        );
+        return jsonResponse(reply);
       } catch (err) {
         const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
         console.error(
           JSON.stringify({
             event: 'vlm_identify_error',
             status,
+            ms: Date.now() - startedAt,
             message: err instanceof Error ? err.message : String(err),
           })
         );

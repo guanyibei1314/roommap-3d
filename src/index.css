@@ -1093,6 +1093,22 @@ body,
   accent-color: #38bdf8;
 }
 
+/* Three buttons side by side, each large enough for a thumb */
+.log-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.log-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+}
+
 .sec-title-row {
   display: flex;
   justify-content: space-between;

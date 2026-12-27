@@ -2,6 +2,7 @@ import React, { lazy, Suspense, useEffect, useState, useTransition } from 'react
 import ReactDOM from 'react-dom/client';
 import { Welcome, type Intent } from './components/Welcome';
 import { FeedbackLayer } from './components/Experience';
+import { startLog } from './engine/log';
 import { listSavedScans, type Project } from './engine/storage';
 import { feedback, readPref } from './experience';
 import './index.css';
@@ -74,6 +75,7 @@ function Studio() {
     </div>
   );
 }
+startLog();
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <Studio />
