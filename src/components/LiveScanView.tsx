@@ -1,3 +1,5 @@
+import {TrackingBoxes,ViewGuide,EvidenceData} from './LiveEvidence';
+import {coverageHint} from '../engine/liveProjection';
 import {ask} from '../experience';
 import {CadViewport} from './CadViewport';
 import {ProfileStudio} from './ProfileStudio';
@@ -8,9 +10,7 @@ import {
   CheckCircle2,
   Cloud,
   Columns2,
-  Compass,
   Layers,
-  Palette,
   Pause,
   Play,
   Radio,
@@ -65,14 +65,11 @@ const INITIAL_STATS: ExtendedLiveStats = {
   turningTooFast: false,
 };
 
+// Geometry sampling and video overlays have independent budgets. Retain the original
+// simulation cadence, since that renderer advances by a fixed angle per frame.
 const FRAME_INTERVAL_MS = 300;
 /** Assumed where the browser does not tell when a picture was taken. */
 const TYPICAL_CAMERA_DELAY_MS = 100;
-
-function formatCompactCount(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
 
 export function LiveScanView(props:LiveScanViewProps){
   const [profile,setProfile]=useState(false);
@@ -112,6 +109,9 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null);
   const [liveScan, setLiveScan] = useState<RoomScanResult | null>(null);
   const [stats, setStats] = useState<ExtendedLiveStats>(INITIAL_STATS);
+  const [enlarged,setEnlarged]=useState(false);
+  const [largeModel,setLargeModel]=useState(false);
+  const [boxes,setBoxes]=useState(true);
   const [overlays, setOverlays] = useState<LiveVlmOverlayItem[]>([]);
   const [frameAspect, setFrameAspect] = useState(3 / 4);
   const [finishing, setFinishing] = useState<{ done: number; total: number } | null>(null);
@@ -210,6 +210,8 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
 
     mountedRef.current = true;
     simYawRef.current = 0;
+    setEnlarged(false);
+    setLargeModel(false);
     setSelectedObjectId(null);
     setOverlays([]);
     setStats(INITIAL_STATS);
@@ -306,6 +308,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
     if (!open || !isScanning) return;
     if (cameraState !== 'ready' && cameraState !== 'sim') return;
 
+    let interval=cameraState==='sim'?FRAME_INTERVAL_MS:150;
     const tick = async (capturedAt?: number) => {
       if (!mountedRef.current || inFlightRef.current) return;
       const mapper = mapperRef.current;
@@ -334,7 +337,10 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
 
       inFlightRef.current = true;
       try {
+        const start=performance.now();
         await mapper.ingestFrame(source, capturedAt);
+        const budget=Math.min(360,Math.max(125,(performance.now()-start)*3.5));
+        if(cameraState!=='sim')interval=interval*.75+budget*.25;
       } catch {
         // swallow single frame error so live stream stays resilient
       } finally {
@@ -349,22 +355,29 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
       let lastAt = -Infinity;
       const onFrame: VideoFrameRequestCallback = (now, metadata) => {
         handle = video.requestVideoFrameCallback(onFrame);
-        if (now - lastAt < FRAME_INTERVAL_MS) return;
+        if (now - lastAt < interval) return;
         lastAt = now;
         void tick(metadata.captureTime ?? metadata.presentationTime - TYPICAL_CAMERA_DELAY_MS);
       };
       handle = video.requestVideoFrameCallback(onFrame);
       return () => video.cancelVideoFrameCallback(handle);
     }
-    timerRef.current = window.setInterval(
-      () => void tick(cameraState === 'ready' ? performance.now() - TYPICAL_CAMERA_DELAY_MS : undefined),
-      FRAME_INTERVAL_MS
-    );
+    let lastAt=-Infinity;
+    timerRef.current = window.setInterval(()=>{
+      const now=performance.now();
+      if(now-lastAt<interval-3)return;
+      lastAt=now;
+      void tick(cameraState==='ready'?now-TYPICAL_CAMERA_DELAY_MS:undefined)
+    },cameraState==='sim'?FRAME_INTERVAL_MS:50);
     return () => stopIngestionLoop();
   }, [open, isScanning, cameraState, stopIngestionLoop]);
 
   const latestId=liveScan?.objects.reduce((prev,o)=>!prev||o.frameFirstSeen>prev.frameFirstSeen?o:prev,liveScan.objects[0])?.id;
-  const activeItem=liveScan?.objects.find(o=>o.id===selectedObjectId)??liveScan?.objects.find(o=>o.id===latestId)??null;
+  const locked=liveScan?.objects.find(o=>o.id===selectedObjectId)??null;
+  const inFrame=overlays.reduce<LiveVlmOverlayItem|undefined>((best,o)=>
+   !best||Math.abs(o.x+o.w/2-.5)<Math.abs(best.x+best.w/2-.5)?o:best,undefined);
+  const activeItem=locked??liveScan?.objects.find(o=>o.id===(inFrame?.objectId??latestId))??null;
+  const aim=coverageHint(stats.coveredSectors??[],stats.yawDeg);
   if (!open) return null;
 
   const handleToggleScan = async () => {
@@ -391,6 +404,8 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
   };
 
   const handleReset = () => {
+    setEnlarged(false);
+    setLargeModel(false);
     simYawRef.current = 0;
     setOverlays([]);
     setSelectedObjectId(null);
@@ -495,11 +510,11 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
         : '整个目标和脚下地面都拍进画面，对准它慢慢绕着走';
     }
     if (stats.turningTooFast) return '转慢一点，画面糊了会认不准家具';
-    if (stats.frameCount > 6 && stats.pitchDeg > -8 && stats.coveragePct < 95) return '手机稍微朝下，让墙脚和地面入镜，尺寸更准';
-    if (stats.coveragePct >= 95) {
-      return stats.pendingViews > 0 ? '已转满一圈，可以点「完成并保存」，剩余画面会自动补认' : '已转满一圈，可以点「完成并保存」';
+    if(stats.frameCount>6&&stats.pitchDeg>0&&stats.coveragePct<95)return '镜头略向下，让墙脚入镜';
+    if (stats.coveragePct >= 100) {
+      return stats.pendingViews>0?'方向已覆盖，仍有画面待识别':'方向已覆盖，可保存并复核尺寸';
     }
-    return '竖屏握持手机，站在原地缓慢转一整圈';
+    return stats.frameCount>4?aim+' · 保持原地':'原地缓慢转身，让地面和墙脚入镜';
   })();
   const nextModelMode = (): ModelRenderMode =>
     modelRenderMode === 'realistic' ? 'hybrid' : modelRenderMode === 'hybrid' ? 'clay' : 'realistic';
@@ -510,7 +525,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
     stats.detector?.state==='failed'?'模型未加载 · 几何推测':
     settings.vlm.enabled?vlmBadge.text:settings.mode==='dfm_fast'?'本机几何推测':'本机识别';
   return (
-    <div className="live-studio-overlay">
+    <div className="live-studio-overlay field-studio" data-enlarged={enlarged} data-large-model={largeModel}>
       {/* TOP COMPACT HUD BAR */}
       <header className="live-hud-bar">
         <div className="live-hud-left">
@@ -524,16 +539,17 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
         </div>
 
         <div className="live-stats-strip">
-          <span>{stats.frameCount} 帧</span><span>{stats.objectCount} 件</span>
+          <span>采纳 {stats.frameCount} 帧</span><span>{stats.objectCount} 件</span>
           <span title={stats.vlmLastError||depthEngineLabel}>{engineStatus}</span>
           {!walking&&<span>覆盖 {Math.round(stats.coveragePct)}%</span>}
+          {activeMode==='room'&&<span className="range-state">{stats.depthModel.state==='loading'?'深度准备中':stats.depthEngine==='ai_depth'?'深度估算':walking||isTargetScan?'相对尺度':'平面估算'}</span>}
         </div>
-        <div className="live-view-toggle">
+        <div className="live-view-toggle" onClick={()=>{setEnlarged(false);setLargeModel(false)}}>
           <button className={layoutMode==='cad'?'active':''} onClick={()=>setLayoutMode('cad')}>CAD 实体</button>
           <button
             className={layoutMode === 'split' ? 'active' : ''}
             onClick={() => setLayoutMode('split')}
-            title="双 3D 视图"
+            title="拖动滑块对照点云与实体"
           >
             <Columns2 size={13} />
             <span>对照</span>
@@ -582,7 +598,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
       {/* MAIN SPLIT WORKSPACE */}
       <div className="live-split-body">
         {/* CAMERA + 2D VLM OVERLAY PANE */}
-        <section className="live-camera-pane">
+        <section className="live-camera-pane" aria-hidden={largeModel} inert={largeModel}>
           {/* Sized like the camera picture, so boxes given in picture coordinates line up */}
           <div className="live-picture" style={{ '--picture-aspect': frameAspect } as React.CSSProperties}>
           {cameraState === 'sim' ? (
@@ -592,72 +608,18 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
           )}
             {(cameraState === 'ready' || cameraState === 'sim') && (
               <div className="live-overlay-layer">
-              {/* Subtle center scanning reticle */}
-              <div className={`scan-reticle ${isScanning ? 'active' : ''}`}>
-                <span className="reticle-corner tl" />
-                <span className="reticle-corner tr" />
-                <span className="reticle-corner bl" />
-                <span className="reticle-corner br" />
-              </div>
-
-              {/* Cloud VLM 2D object bounding boxes */}
-              {overlays.map((item, idx) => {
-                const topPct = Math.max(0, Math.min(95, item.y * 100));
-                const leftPct = Math.max(0, Math.min(95, item.x * 100));
-                const widthPct = Math.max(4, Math.min(100 - leftPct, item.w * 100));
-                const heightPct = Math.max(4, Math.min(100 - topPct, item.h * 100));
-                const labelInside = topPct < 9;
-
-                return (
-                  <button
-                    type="button" key={`${item.name}-${idx}`}
-                    disabled={!item.objectId||!liveScan?.objects.some(o=>o.id===item.objectId)}
-                    onClick={()=>{setSelectedObjectId(item.objectId??null);setLayoutMode('cad')}}
-                    aria-label={'定位'+item.name}
-                    className="live-det-box"
-                    style={{
-                      left: `${leftPct}%`,
-                      top: `${topPct}%`,
-                      width: `${widthPct}%`,
-                      height: `${heightPct}%`,
-                    }}
-                  >
-                    <span className={`live-det-label ${labelInside ? 'inside' : ''}`}>
-                      {item.name}{item.confidence!==undefined?' '+Math.round(item.confidence*100)+'%':''}
-                    </span>
-                  </button>
-                );
-              })}
+              {(!overlays.length||!boxes)&&<div className={'scan-reticle'+(isScanning?' active':'')}>
+                <span className="reticle-corner tl"/><span className="reticle-corner tr"/>
+                <span className="reticle-corner bl"/><span className="reticle-corner br"/>
+              </div>}
+              {!largeModel&&boxes&&isScanning&&<TrackingBoxes key={liveScan?.id} mapper={mapperRef} stream={videoRef} items={overlays} selected={selectedObjectId}
+                delay={TYPICAL_CAMERA_DELAY_MS} choose={id=>{setSelectedObjectId(id);setEnlarged(false);if(layoutMode==='pointcloud')setLayoutMode('cad')}}/>}
               </div>
             )}
           </div>
+          {(cameraState==='ready'||cameraState==='sim')&&<ViewGuide aspect={frameAspect} stats={stats} room={activeMode==='room'} enlarged={enlarged} toggle={()=>setEnlarged(!enlarged)}
+           boxes={boxes} showBoxes={()=>setBoxes(!boxes)}/>}
 
-          {(cameraState === 'ready' || cameraState === 'sim') && (
-            <div className="live-overlay-layer">
-              {/* Compass & Orientation HUD */}
-              <div className="live-compass-badge">
-                <Compass size={12} />
-                <span>
-                  朝向 {Math.round(stats.yawDeg)}° · 俯仰 {Math.round(stats.pitchDeg)}°
-                </span>
-              </div>
-
-              {/* Coverage mini bar */}
-              <div className="live-coverage-bar">
-                <div
-                  className="live-coverage-fill"
-                  style={{ width: `${Math.max(4, Math.min(100, stats.coveragePct))}%` }}
-                />
-              </div>
-
-              {/* Bottom guidance hint */}
-              <div className={`live-camera-hint ${stats.turningTooFast ? 'is-warning' : ''}`}>
-                {cameraHint}
-              </div>
-            </div>
-          )}
-
-          {/* CAMERA STARTING / ERROR FALLBACK */}
           {cameraState === 'starting' && (
             <div className="live-camera-fallback">
               <Radio size={26} className="pulse-icon" />
@@ -691,61 +653,43 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
           )}
         </section>
 
-        {/* LIVE 3D DUAL VIEWPORT PANE */}
-        <section className="live-3d-pane">
-          {liveScan&&layoutMode==='cad'&&<>
-            {stats.frameCount===0&&!activeItem?<div className="cad-empty">
+        {(cameraState==='ready'||cameraState==='sim')&&<div className={'capture-guidance'+(stats.turningTooFast?' caution':'')}>
+         <i/>{!isScanning?'已暂停采集 · 点击继续恢复建图':largeModel?'正在采集 · 点收起可返回取景':cameraHint}
+        </div>}
+        <section className="live-3d-pane" data-layout={layoutMode}>
+          {liveScan && layoutMode!=='whitemodel'&&(
+            stats.frameCount===0&&!activeItem?<div className="cad-empty">
               <strong>{isTargetScan?'对准目标':'等待画面'}</strong>
               <span>{walking?'侧移手机，保持画面重叠':'识别到物体后会显示尺寸与位置'}</span>
-              <button onClick={async()=>{if(await discard('切换到实时取形？','切换'))onProfile()}}>试用单件实时取形</button></div>:
-            <CadViewport scan={liveScan} selected={activeItem} onSelect={setSelectedObjectId} live/>}
-            {liveScan.objects.length>0&&<div className="live-parts">
-              <button aria-pressed={!selectedObjectId} onClick={()=>setSelectedObjectId(null)}>跟随最新</button>
-              {liveScan.objects.map(o=><button key={o.id} aria-pressed={o.id===selectedObjectId} onClick={()=>setSelectedObjectId(o.id)}>{o.name}</button>)}
-            </div>}
-            {stats.frameCount>0&&<SolidData live item={activeItem} scan={liveScan}/>}
-          </>}
-          {liveScan && layoutMode!=='cad' && (
-            <DualViewport3D
-              scan={liveScan}
-              layoutMode={layoutMode}
-              pointColorMode={pointColorMode}
-              modelRenderMode={modelRenderMode}
-              syncCameras={true}
-              showThumbnails={true}
-              replayFrame={-1}
-              selectedObjectId={selectedObjectId}
-              onSelectObject={setSelectedObjectId}
-              measureMode={false}
-              isLive={true}
-            />
+              <button onClick={async()=>{if(await discard('切换到实时取形？','切换'))onProfile()}}>试用单件实时取形</button>
+            </div>:<CadViewport scan={liveScan} selected={layoutMode==='cad'?activeItem:locked} onSelect={setSelectedObjectId} live paused={enlarged}
+              evidence={layoutMode==='cad'?(activeItem?undefined:'pointcloud'):layoutMode}
+              expanded={largeModel} expand={()=>setLargeModel(!largeModel)}
+              planar={!walking&&!isTargetScan&&stats.depthEngine!=='ai_depth'}
+              pointColor={pointColorMode} toggleColor={()=>setPointColorMode(m=>m==='rgb'?'height':'rgb')}/>
           )}
-
-          {layoutMode!=='cad'&&<div className="live-floating-toggles">
-            <button
-              className="live-color-toggle"
-              onClick={() => setModelRenderMode(nextModelMode())}
-              title="切换 3D 建模风格（实景材质 / 虚实融合 / 建筑白模）"
-            >
-              <Layers size={13} />
-              <span>{modelModeLabel}</span>
-            </button>
-            <button
-              className="live-color-toggle"
-              onClick={() => setPointColorMode((m) => (m === 'height' ? 'rgb' : 'height'))}
-              title="切换点云配色"
-            >
-              <Palette size={13} />
-              <span>{pointColorMode === 'height' ? '高度彩虹' : '真实色彩'}</span>
-            </button>
-          </div>}
-
-          {layoutMode!=='cad'&&stats.frameCount === 0 && (
-            <div className="live-empty-banner">
-              {isTargetScan
-                ? '对准一个物体或建筑，绕着它走，这里会显示它的模型和尺寸'
-                : '竖屏原地缓慢转一整圈，3D 点云与房间模型将在此实时生长'}
+          {liveScan&&layoutMode==='whitemodel'&&<>
+            <DualViewport3D scan={liveScan} layoutMode={layoutMode} pointColorMode={pointColorMode}
+              modelRenderMode={modelRenderMode} syncCameras showThumbnails={false}
+              replayFrame={-1} selectedObjectId={selectedObjectId} onSelectObject={setSelectedObjectId}
+              measureMode={false} isLive paused={enlarged}/>
+            <div className="live-floating-toggles">
+              <button className="live-color-toggle" onClick={()=>setModelRenderMode(nextModelMode())}
+                title="切换 3D 建模风格"><Layers size={13}/><span>{modelModeLabel}</span></button>
             </div>
+          </>}
+          {liveScan&&liveScan.objects.length>0&&(
+           <div className="live-parts">
+             <button aria-pressed={!locked} onClick={()=>setSelectedObjectId(null)}>{layoutMode==='cad'?'跟随镜头':'全部'}</button>
+             {liveScan.objects.map(o=><button key={o.id} aria-pressed={o.id===locked?.id}
+               onClick={()=>setSelectedObjectId(o.id===locked?.id?null:o.id)}>{o.name}</button>)}
+           </div>
+          )}
+          {liveScan&&stats.frameCount>0&&(
+            layoutMode==='cad'&&activeItem?<SolidData live item={activeItem} scan={liveScan}/>:
+             <EvidenceData item={activeItem} mode={layoutMode} inspect={()=>{
+              setSelectedObjectId(activeItem?.id??null);setLayoutMode('cad')
+             }}/>
           )}
         </section>
       </div>

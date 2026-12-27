@@ -1,3 +1,4 @@
+import { hasUnknownBounds } from '../engine/roomSize';
 import type { CameraPose, FittedObject3D, RoomScanResult, RoomStructure, Surface } from '../types';
 import { createDefaultRoomStructure, unprojectPoint } from '../engine/roomFitter';
 
@@ -268,7 +269,8 @@ export function calibrateReference(scan: RoomScanResult, observed: number, actua
     ...s,
     center: [s.center[0] * k, s.center[1] * k],
     floorY: s.floorY * k,
-    walls: s.walls.map((w) => ({
+    boundsUnknown: hasUnknownBounds(scan) || undefined,
+    walls: hasUnknownBounds(scan) ? [] : s.walls.map((w) => ({
       ...w,
       start: [w.start[0] * k, w.start[1] * k],
       end: [w.end[0] * k, w.end[1] * k],

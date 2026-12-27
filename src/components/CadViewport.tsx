@@ -1,8 +1,10 @@
+import { hasUnknownBounds } from '../engine/roomSize';
+import { createEvidence, evidenceBounds } from '../spatial/liveEvidence';
 import { quiet } from '../experience';
 import React, { useEffect, useRef, useState } from 'react';
 import * as T from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Focus, Maximize, BoxSelect, Ruler } from 'lucide-react';
+import { Focus, Maximize, BoxSelect, Ruler, Expand, Shrink } from 'lucide-react';
 import { disposeGroupChildren } from './furnitureModels';
 import { drawSheet, sizeSheet } from '../spatial/drawing';
 import { cornersOf, makeSolid, roomBounds } from '../spatial/solid';
@@ -15,6 +17,12 @@ type Props = {
   selected: FittedObject3D | null;
   onSelect: (id: string | null) => void;
   live?: boolean;
+  evidence?: 'split' | 'pointcloud';
+  pointColor?: 'rgb' | 'height';
+  toggleColor?: () => void;
+  expanded?: boolean;
+  expand?: () => void;
+  planar?: boolean;
   paused?: boolean;
   unit?: string;
   unscaled?: boolean;
@@ -113,10 +121,14 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     lastFit = '',
     userMoved = false;
   const dir = new T.Vector3();
+  let cut = 0.43;
+  let evidence: ReturnType<typeof createEvidence> | undefined;
+  let observed: ReturnType<typeof evidenceBounds> | undefined;
+  const provisional = () => hasUnknownBounds(props.scan);
   const selectedBounds = () =>
     props.selected && !props.selected.manualPoint ? props.selected : roomBounds(props.scan);
   const activeBounds = () =>
-    solo || props.scan.structure.kind === 'object' ? selectedBounds() : roomBounds(props.scan);
+    solo || props.scan.structure.kind === 'object' ? selectedBounds() : (observed ?? roomBounds(props.scan));
   // A short, interruptible orbit. The drawing always projects the same
   // camera as the mesh, even between orthographic presets.
   let glide: ((now: number) => void) | undefined;
@@ -161,13 +173,26 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
       if (w.mesh.visible !== visible) renderer.shadowMap.needsUpdate = true;
       w.mesh.visible = visible;
     }
-    renderer.render(scene, camera);
+    const edge = props.evidence === 'pointcloud' ? 1 : props.evidence === 'split' ? cut : 0;
+    if (edge < 1) renderer.render(scene, camera);
+    if (edge > 0)
+      (evidence ??= createEvidence()).draw(
+        renderer,
+        camera,
+        props.scan,
+        props.pointColor ?? 'rgb',
+        edge,
+        width,
+        height,
+      );
     drawSheet(
       layer,
       camera,
       width,
       height,
-      props.selected?.manualPoint ? null : selectedBounds(),
+      props.evidence || props.selected?.manualPoint || (!props.selected && provisional())
+        ? null
+        : selectedBounds(),
       !!props.selected && !solo && props.scan.structure.kind !== 'object',
       dims,
       props.unit ?? 'mm',
@@ -194,9 +219,30 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     controls.target.copy(center);
     controls.update();
     camera.updateMatrixWorld();
-    const corners = cornersOf(bounds).map((p) => p.applyMatrix4(camera.matrixWorldInverse));
-    const ext = new T.Box3().setFromPoints(corners).getSize(new T.Vector3());
-    const pad = Math.max(36, Math.min(80, height * 0.24));
+    const projected = new T.Box3();
+    // Fit the observed wedge, not all eight corners of a mostly empty room.
+    if (observed && !solo && props.scan.pointCloud.count + props.scan.objects.length > 0) {
+      const { positions, count } = props.scan.pointCloud;
+      const pt = new T.Vector3();
+      for (let i = 0; i < count; i++)
+        projected.expandByPoint(pt.fromArray(positions, i * 3).applyMatrix4(camera.matrixWorldInverse));
+      for (const obj of props.scan.objects)
+        for (const corner of cornersOf(obj))
+          projected.expandByPoint(corner.applyMatrix4(camera.matrixWorldInverse));
+      const offset = projected.getCenter(pt);
+      offset.z = 0;
+      offset.applyQuaternion(camera.quaternion);
+      camera.position.add(offset);
+      controls.target.add(offset);
+      camera.updateMatrixWorld();
+    } else {
+      for (const corner of cornersOf(bounds))
+        projected.expandByPoint(corner.applyMatrix4(camera.matrixWorldInverse));
+    }
+    const ext = projected.getSize(new T.Vector3());
+    const pad = props.evidence
+      ? Math.min(46, Math.max(25, height * 0.12))
+      : Math.max(36, Math.min(80, height * 0.24));
     camera.zoom = Math.min(
       Math.max(40, width - pad - 14) / Math.max(ext.x, 0.0001),
       Math.max(35, height - pad - 54) / Math.max(ext.y, 0.0001),
@@ -215,13 +261,19 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     layer.width = width * scale;
     layer.height = height * scale;
     sizeSheet(camera, width, height);
+    if (props?.evidence) camera.clearViewOffset();
     fit(view);
   }
   const observer = new ResizeObserver(resize);
   observer.observe(host);
   function sync(p: Props, isolated: boolean, dimensions: boolean) {
     if (
-      props?.scan === p.scan &&
+      props?.scan?.id === p.scan.id &&
+      props?.scan.structure === p.scan.structure &&
+      props?.scan.objects === p.scan.objects &&
+      props?.evidence === p.evidence &&
+      props?.pointColor === p.pointColor &&
+      (!p.evidence || props?.scan.pointCloud === p.scan.pointCloud) &&
       props?.selected === p.selected &&
       isolated === solo &&
       props?.paused === p.paused &&
@@ -233,9 +285,19 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
       return;
     }
     if (p.paused) glide = undefined;
-    if (props?.scan !== p.scan || props?.selected !== p.selected || isolated !== solo)
+    if (
+      props?.scan.objects !== p.scan.objects ||
+      props?.scan.structure !== p.scan.structure ||
+      props?.selected !== p.selected ||
+      isolated !== solo
+    )
       renderer.shadowMap.needsUpdate = true;
     const changed = props?.scan.id !== p.scan.id;
+    const compareChanged = !!props?.evidence !== !!p.evidence;
+    if (compareChanged) {
+      if (p.evidence) camera.clearViewOffset();
+      else sizeSheet(camera, width, height);
+    }
     const prev = props?.selected?.id;
     props = p;
     dims = dimensions && !p.unscaled;
@@ -244,12 +306,19 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     const reset = changed || isolating !== solo || (isolating && prev !== p.selected?.id);
     solo = isolating;
     const s = p.scan.structure;
-    const k = JSON.stringify([s.width, s.depth, s.height, s.center, s.walls, single]);
+    observed = provisional() ? evidenceBounds(p.scan) : undefined;
+    const k = JSON.stringify([s.width, s.depth, s.height, s.center, s.walls, single, provisional()]);
     if (k !== roomKey) {
       roomKey = k;
       disposeGroupChildren(room);
       walls = [];
-      if (!single) {
+      if (!single && provisional()) {
+        const grid = new T.GridHelper(16, 32, 0x5789b9, 0x5e87a7);
+        grid.material.transparent = true;
+        grid.material.opacity = 0.24;
+        grid.material.depthWrite = false;
+        room.add(grid);
+      } else if (!single) {
         const [x, z] = s.center;
         const floor = prism(s.width, 0.045, s.depth, 0xf0f3f7);
         floor.position.set(x, s.floorY - 0.0225, z);
@@ -320,17 +389,24 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
     key.shadow.normalBias = 0.0015 * span;
     key.shadow.camera.updateProjectionMatrix();
     const fitKey =
-      (isolating ? bounds.position.map((t) => Math.round(t * 50)).join('/') + ':' : '') +
-      bounds.size.map((n) => Math.round(Math.log(Math.max(n, 0.0001)) * 12)).join(',');
-    if (reset || (!userMoved && lastFit !== fitKey)) {
+      (isolating || observed
+        ? bounds.position.map((t) => Math.round(t * (isolating ? 50 : 4))).join('/') + ':'
+        : '') +
+      bounds.size
+        .map((n) => Math.round(Math.log(Math.max(n, 0.0001)) * (observed && !isolating ? 5 : 12)))
+        .join(',');
+    if (reset || (!userMoved && (lastFit !== fitKey || compareChanged))) {
       if (changed) {
         view = 'iso';
         setView(view);
       }
       userMoved = false;
       lastFit = fitKey;
-      glide = undefined;
-      fit(view);
+      if (!reset && observed && !solo && p.live) jump(view);
+      else {
+        glide = undefined;
+        fit(view);
+      }
     }
     request();
   }
@@ -369,6 +445,7 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
       return;
     const r = canvas.getBoundingClientRect(),
       ray = new T.Raycaster();
+    if (props.evidence === 'pointcloud' || (props.evidence === 'split' && x - r.left < r.width * cut)) return;
     ray.setFromCamera(new T.Vector2((2 * (x - r.left)) / width - 1, 1 - (2 * (y - r.top)) / height), camera);
     const hit = ray.intersectObjects(bodies.children, true).find((item) => item.object instanceof T.Mesh);
     let obj: T.Object3D | undefined = hit?.object;
@@ -387,6 +464,10 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
   resize();
   return {
     sync,
+    divide(value: number) {
+      cut = value;
+      request();
+    },
     preset: (v: View | null) => {
       view = v;
       setView(v);
@@ -401,6 +482,7 @@ function createSheet(host: HTMLDivElement, layer: HTMLCanvasElement, setView: (v
       key.shadow.dispose();
       disposeGroupChildren(room);
       disposeGroupChildren(bodies);
+      evidence?.dispose();
       renderer.dispose();
       canvas.remove();
     },
@@ -416,7 +498,9 @@ export function CadViewport(props: Props) {
     [dims, setDims] = useState(true);
   const [failed, setFailed] = useState(false);
   const { scan, selected } = props;
-  const solo = isolate && selected && !selected.manualPoint && scan.structure.kind !== 'object';
+  const [divide, setDivide] = useState(43);
+  const solo =
+    !props.evidence && isolate && selected && !selected.manualPoint && scan.structure.kind !== 'object';
   useEffect(() => {
     try {
       ref.current = createSheet(host.current!, layer.current!, setView);
@@ -435,37 +519,86 @@ export function CadViewport(props: Props) {
     ref.current?.sync(props, !!solo, dims);
   });
   return (
-    <div className="cad-stage" ref={host}>
+    <div className="cad-stage" data-evidence={props.evidence} ref={host}>
       <canvas className="cad-drawing" ref={layer} aria-hidden="true" />
-      <div className="cad-caption">
-        <strong>{selected?.name ?? (scan.id === 'demo-bedroom-01' ? '示例卧室' : scan.title)}</strong>
-        <span>
-          {props.unscaled
-            ? '未标定'
-            : scan.isDemo
-              ? '演示数据'
-              : selected?.part
-                ? '参数设计'
-                : selected?.edited
-                  ? '已设尺寸'
-                  : scan.structure.sizeSource === 'assumed'
-                    ? selected
-                      ? '几何估算 · 未标定'
-                      : '默认空间 · 未标定'
-                    : scan.structure.sizeSource === 'user'
-                      ? '已校准'
-                      : scan.structure.sizeSource === 'reference'
-                        ? '参考标定'
-                        : '估算'}{' '}
-          {!props.unscaled && ' · ' + (props.unit ?? 'mm')}
-        </span>
-      </div>
+      {props.evidence ? (
+        <div className="evidence-caption">
+          <button type="button" onClick={props.toggleColor} title="切换点云着色" aria-label="切换点云着色">
+            {props.pointColor === 'height' ? '高度' : props.planar ? '平面点云' : '原色点云'} ·{' '}
+            {scan.pointCloud.count.toLocaleString('zh-CN')} 点
+          </button>
+          <span>
+            {props.evidence === 'split' ? '拟合实体 · ' : ''}
+            {scan.structure.sizeSource === 'depth'
+              ? '深度估算'
+              : scan.structure.sizeSource === 'tracking'
+                ? '相对尺度'
+                : '未标定'}
+          </span>
+        </div>
+      ) : (
+        <div className="cad-caption">
+          <strong>{selected?.name ?? (scan.id === 'demo-bedroom-01' ? '示例卧室' : scan.title)}</strong>
+          <span>
+            {props.unscaled
+              ? '未标定'
+              : scan.isDemo
+                ? '演示数据'
+                : selected?.part
+                  ? '参数设计'
+                  : selected?.edited
+                    ? '已设尺寸'
+                    : scan.structure.sizeSource === 'assumed'
+                      ? selected
+                        ? '几何估算 · 未标定'
+                        : '局部建图 · 未标定'
+                      : scan.structure.sizeSource === 'user'
+                        ? '已校准'
+                        : scan.structure.sizeSource === 'reference'
+                          ? '参考标定'
+                          : '估算'}{' '}
+            {!props.unscaled && ' · ' + (props.unit ?? 'mm')}
+          </span>
+        </div>
+      )}
+      {props.evidence === 'split' && (
+        <div className="comparison" style={{ '--cut': divide + '%' } as React.CSSProperties}>
+          <div className="cut-line" />
+          <span className="cut-grip" aria-hidden="true">
+            ‹ ›
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            value={divide}
+            aria-label="拖动对照点云与拟合实体"
+            aria-valuetext={'点云 ' + divide + '%，实体 ' + (100 - divide) + '%'}
+            onChange={(event) => {
+              const value = event.currentTarget.valueAsNumber;
+              setDivide(value);
+              ref.current?.divide(value / 100);
+            }}
+          />
+        </div>
+      )}
       {failed && <div className="cad-failure">无法启动三维视图，请使用支持 WebGL 2 的浏览器。</div>}
       <div className="cad-tools">
-        <button title="尺寸标注" aria-label="尺寸标注" aria-pressed={dims} onClick={() => setDims(!dims)}>
-          <Ruler size={17} />
-        </button>
-        {selected && !selected.manualPoint && scan.structure.kind !== 'object' && (
+        {props.expand && (
+          <button
+            aria-label={props.expanded ? '收起三维' : '放大三维'}
+            aria-pressed={props.expanded}
+            onClick={props.expand}
+          >
+            {props.expanded ? <Shrink size={17} /> : <Expand size={17} />}
+          </button>
+        )}
+        {!props.evidence && (
+          <button title="尺寸标注" aria-label="尺寸标注" aria-pressed={dims} onClick={() => setDims(!dims)}>
+            <Ruler size={17} />
+          </button>
+        )}
+        {!props.evidence && selected && !selected.manualPoint && scan.structure.kind !== 'object' && (
           <button
             aria-label={solo ? '返回全景' : '单独查看'}
             title="隔离选中实体"

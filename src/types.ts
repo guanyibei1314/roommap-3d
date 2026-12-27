@@ -115,6 +115,8 @@ export interface RoomStructure {
   kind?: 'room' | 'object';
   /** Where width/depth come from. Missing on scans saved by older versions. */
   sizeSource?: 'design' | 'silhouette' | 'tracking' | 'reference' | 'depth' | 'vlm' | 'assumed' | 'user';
+  /** A reference length can scale furniture without establishing a room perimeter. */
+  boundsUnknown?: boolean;
   sizeErrorPct?: number; // expected width/depth error for sizeSource 'depth'
   heightMeasured?: boolean;
   /** False if an object was only seen from one side, so that its depth is a guess. */
@@ -230,6 +232,7 @@ export interface LiveMapperStats {
   vlmLastError?: string;
   yawDeg: number;
   pitchDeg: number;
+  coveredSectors?:number[];
   coveragePct: number; // 0..100 estimated horizontal angular coverage
   fps: number;
   depthEngine?: 'ai_depth' | 'dfm_planar';

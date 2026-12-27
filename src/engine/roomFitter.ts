@@ -795,7 +795,8 @@ function faceTable(chair: FittedObject3D, table: FittedObject3D, chairCount: num
  */
 export function refineRoomLayout(
   objects: FittedObject3D[],
-  structure: RoomStructure
+  structure: RoomStructure,
+  provisional=false
 ): FittedObject3D[] {
   const halfW = structure.width / 2;
   const halfD = structure.depth / 2;
@@ -805,6 +806,13 @@ export function refineRoomLayout(
   for (const obj of objects) {
     normalizeObjectCategoryAndSize(obj);
     if (obj.supportSurface === 'tabletop') continue;
+    // In a partial sweep neither the back wall nor the room extents are known.
+    // Preserve the observed bearing and range instead of pushing furniture to a template.
+    if(provisional) {
+      if(obj.supportSurface==='floor')obj.position[1]=0;
+      else obj.position[1]=clamp(obj.position[1],0,Math.max(0,structure.height-obj.size[1]));
+      continue;
+    }
     if (isWallOpening(obj.category)) {
       mountOpening(obj, structure);
       continue;
@@ -883,7 +891,7 @@ export function refineRoomLayout(
     }
   }
   const floorObjs = objects.filter((o) => o.supportSurface === 'floor');
-  arrangeOnFloor(floorObjs, structure, (o) => snappedWall.get(o));
+  if (!provisional) arrangeOnFloor(floorObjs, structure, (o) => snappedWall.get(o));
 
   for (const tv of objects.filter((o) => o.category === 'tv')) {
     const [hx, hz] = getWorldHalfExtents(tv);

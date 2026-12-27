@@ -1,3 +1,4 @@
+import { hasUnknownBounds } from '../engine/roomSize';
 import React, { useState } from 'react';
 import { Box, SquarePen, X } from 'lucide-react';
 import { sourceLabel, mm, roomBounds, solidLitres } from '../spatial/solid';
@@ -15,6 +16,7 @@ export function SolidData({ scan, item, live, onClear, onApply }: Props) {
   const [w, h, d] = (item ?? roomBounds(scan)).size;
   const fields = [w, d, h];
   const kind = scan.structure.kind === 'object';
+  const unknown = !item && hasUnknownBounds(scan);
   const geometry = item?.rawLabel === 'geometry';
   const actual = item?.edited || (!item && scan.structure.sizeSource === 'user');
   const confidence =
@@ -38,7 +40,7 @@ export function SolidData({ scan, item, live, onClear, onApply }: Props) {
               : scan.structure.sizeSource === 'tracking' ||
                   (scan.structure.sizeSource === 'reference' && !scan.structure.walls.length)
                 ? '扫描范围'
-                : '房间尺寸')}
+                : unknown ? '局部建图' : '房间尺寸')}
         </strong>
         <span>
           {item
@@ -48,7 +50,7 @@ export function SolidData({ scan, item, live, onClear, onApply }: Props) {
               : actual
                 ? '已校准'
                 : scan.structure.sizeSource === 'assumed'
-                  ? '默认值'
+                  ? unknown ? '边界未定' : '默认值'
                   : scan.structure.sizeSource === 'reference'
                     ? '已标定'
                     : '估算'}
@@ -67,7 +69,7 @@ export function SolidData({ scan, item, live, onClear, onApply }: Props) {
           </button>
         )}
       </div>
-      {!item?.manualPoint && (
+      {!unknown && !item?.manualPoint && (
         <div className="data-measures">
           {fields.map((n, i) => (
             <label key={i}>
@@ -127,7 +129,7 @@ export function SolidData({ scan, item, live, onClear, onApply }: Props) {
           ) : (
             <>
               <span>
-                {scan.structure.sizeSource === 'assumed'
+                {unknown ? '尚未确定墙间距' : scan.structure.sizeSource === 'assumed'
                   ? '未标定'
                   : (scan.isDemo ? '示例面积 ' : '投影面积 ') + (w * d).toFixed(2) + ' m²'}
               </span>

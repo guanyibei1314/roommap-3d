@@ -1,3 +1,4 @@
+import { hasUnknownBounds } from './roomSize';
 import {makeSolid} from '../spatial/solid';
 import * as THREE from 'three';
 import { surfaceMesh } from '../spatial/scene';
@@ -69,7 +70,7 @@ export async function createExportRoot(scan: RoomScanResult, useSurface = false)
   }
 
   const { width, depth, walls } = scan.structure;
-  if (scan.structure.kind !== 'object') {
+  if (scan.structure.kind !== 'object' && !hasUnknownBounds(scan)) {
     const floorMat = new THREE.MeshStandardMaterial({ color: 0xe5e0d8, roughness: 0.9 });
     const wallMat = new THREE.MeshStandardMaterial({ color: 0xf4f6f9, roughness: 0.85 });
 
@@ -106,6 +107,7 @@ export async function exportFittedRoomGLB(scan: RoomScanResult, useSurface = fal
   const { GLTFExporter } = await import('three/examples/jsm/exporters/GLTFExporter.js');
   const root = await createExportRoot(scan, useSurface);
   try {
+    if (!root.children.length) throw Error('暂无可导出的实体，请先导出 PLY 点云或继续识别');
     const glb = await new GLTFExporter().parseAsync(root, { binary: true });
     triggerDownload(
       new Blob([glb as ArrayBuffer], { type: 'model/gltf-binary' }),

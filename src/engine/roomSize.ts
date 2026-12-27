@@ -15,12 +15,22 @@ export interface RoomSizeStatus {
 
 const UNRELIABLE_ERROR_PCT = 35;
 
+/** An internal fallback box is useful for the solver, never as measured architecture. */
+export function hasUnknownBounds({structure, isDemo}: Pick<RoomScanResult, 'structure' | 'isDemo'>) {
+  return !isDemo && structure.kind !== 'object' &&
+    (structure.sizeSource === 'assumed' || structure.boundsUnknown === true);
+}
+
 /** Tells the user where the displayed room size comes from. `null` for the built-in demo. */
 export function describeRoomSize(
   structure: RoomStructure,
   isDemo: boolean | undefined
 ): RoomSizeStatus | null {
   if (isDemo||structure.sizeSource==='design') return null;
+  if (hasUnknownBounds({structure, isDemo})) return {
+    label: structure.sizeSource === 'reference' ? '比例已标定，房间边界仍未知' : '未测出房间边界，可填写实测尺寸',
+    unmeasured: true, warn: true,
+  };
   if(structure.sizeSource==='reference')return {label:'已按参考长度等比缩放',unmeasured:false,warn:false};
   if (structure.kind === 'object' && structure.sizeSource !== 'user') {
     if (structure.sizeSource === 'silhouette' && structure.depthObserved===false) return {label:'单面拟合 · 高度取输入值，背面未测量', unmeasured:true, warn:true};
