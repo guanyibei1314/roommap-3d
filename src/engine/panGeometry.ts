@@ -38,6 +38,12 @@ export function pickEvenIndices(count: number, max: number): number[] {
 }
 
 const LONG_SIDE_FOV_DEG = 66;
+export function validLensHeight(mm?:number): mm is number {
+  return mm !== undefined && Number.isInteger(mm) && mm >= 400 && mm <= 2200;
+}
+export function lensHeight(mm?:number) {
+  return validLensHeight(mm) ? mm / 1000 : 1.35;
+}
 
 /** Vertical field of view of a typical phone main camera, whose long image side spans ~66 deg. */
 export function verticalFovDeg(aspect: number): number {

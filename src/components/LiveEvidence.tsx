@@ -182,7 +182,7 @@ export function EvidenceData({
       </span>
       <span>
         <strong>{size}</strong>
-        <small>估算宽 × 深 × 高 · mm</small>
+        <small>{item.boxReading?'双面测量':'估算'}宽 × 深 × 高 · mm</small>
       </span>
       <ArrowUpRight size={15} />
     </button>

@@ -21,6 +21,8 @@ export interface RecognizedView {
   pose: CameraPose;
   aspect: number;
   sightings: Sighting[];
+  /** True only for a stationary capture with an explicit floor-to-lens measurement. */
+  knownLensHeight?: boolean;
   /** `isMeasured` = from the depth network; otherwise only a guess from the assumed room shape. */
   depth: { map: Float32Array; width: number; height: number; isMeasured: boolean } | null;
 }
@@ -172,13 +174,15 @@ function frontDistance(
   let fromMap: number | null = null;
   if (depth) {
     const d = getMedianDepthInBox(depth.map, depth.width, depth.height, s.box);
-    const [px, , pz] = unprojectPoint(x + w / 2, y + h * 0.55, d, pose, aspect);
-    fromMap = Math.hypot(px - pose.position[0], pz - pose.position[2]);
+    if (Number.isFinite(d)) {
+      const [px, , pz] = unprojectPoint(x + w / 2, y + h * 0.55, d, pose, aspect);
+      fromMap = Math.hypot(px - pose.position[0], pz - pose.position[2]);
+    }
   }
   // Where the object meets the floor fixes its distance by camera height alone
   let fromFloor: number | null = null;
   const hangs = s.category === 'ac' && !isStandingAirConditioner(s.name);
-  if (!hangs && !isTabletop(s) && y + h < 1 - EDGE && elevation.min < -0.16) {
+  if (!hangs && s.placement !== 'on_wall' && s.category !== 'window' && !isTabletop(s) && y + h < 1 - EDGE && elevation.min < -0.16) {
     fromFloor = clamp(pose.position[1] / Math.tan(-elevation.min), 0.3, 8);
   }
 
@@ -190,6 +194,12 @@ function frontDistance(
     const distance =
       ratio > 1.3 || ratio < 1 / 1.3 ? Math.min(fromMap, fromFloor) : (fromMap + fromFloor) / 2;
     return { distance, measured: true };
+  }
+  // When the contact point is well below the horizon, a known camera height
+  // gives a scale cue independent of category. A cabinet can be taller than
+  // the template, so do not pull it closer just because it appears tall.
+  if (view.knownLensHeight && fromFloor !== null && elevation.min < -.24) {
+    return { distance: fromFloor, measured: true };
   }
   // Without depth, how tall the thing looks compared with others of its kind tells the distance
   const isWhole = y > EDGE && y + h < 1 - EDGE;
@@ -462,12 +472,13 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
   const name = vote(agreeing, (s) => s.name);
   const placements = agreeing.filter((m) => m.sighting.placement);
   const placement = placements.length ? vote(placements, (s) => s.placement!) : undefined;
-  const best = agreeing.reduce((a, b) =>
-    b.sighting.confidence * b.sighting.box.w * b.sighting.box.h >
-    a.sighting.confidence * a.sighting.box.w * a.sighting.box.h
-      ? b
-      : a
-  );
+  // A close clipped view can be larger than a complete one. Do not use a
+  // missing top or base to estimate the height of the whole object.
+  const complete = agreeing.filter(({sighting:{box}}) => box.y>EDGE && box.y+box.h<1-EDGE);
+  const best = (complete.length ? complete : agreeing).reduce((a,b) => {
+    const quality = (m:Placed) => m.sighting.confidence*m.sighting.box.w*m.sighting.box.h;
+    return quality(b)>quality(a)?b:a;
+  });
   const tabletop =
     !/落地灯/.test(name) && (isTabletopCategory(category) || placement === 'on_surface');
 
@@ -529,8 +540,9 @@ function toObject(cluster: Cluster, views: RecognizedView[], options: FusionOpti
   const wz = front[1] - Math.cos(bearing) * push;
 
   const seenWidth = 2 * distance * Math.tan(Math.min(1.2, angularWidth / 2));
-  const seenHeight =
-    distance * (Math.tan(clamp(best.elevation.max, -1.2, 1.2)) - Math.tan(clamp(best.elevation.min, -1.2, 1.2)));
+  const verticalSpan = (m:Placed) => Math.tan(clamp(m.elevation.max,-1.2,1.2))-Math.tan(clamp(m.elevation.min,-1.2,1.2));
+  const heights = complete.map(m=>m.distance*verticalSpan(m)).filter(v=>v>0&&Number.isFinite(v));
+  const seenHeight = heights.length>1?median(heights):distance*verticalSpan(best);
   const trust = trustInMeasuredSize(category);
   const width =
     (1 - trust.width) * def[0] + trust.width * clamp(seenWidth, def[0] * 0.65, maxWidth(category));

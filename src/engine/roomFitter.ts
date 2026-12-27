@@ -83,7 +83,7 @@ export function getMedianDepthInBox(
       }
     }
   }
-  if (samples.length === 0) return 2.2;
+  if (samples.length === 0) return NaN;
   samples.sort((a, b) => a - b);
   return samples[Math.floor(samples.length * 0.45)];
 }
@@ -472,7 +472,7 @@ export function resizeScan<T extends ResizableScan>(
       ...p,
       position: [p.position[0] * sx, p.position[1], p.position[2] * sz] as [number, number, number],
     })),
-    objects: isObject ? moved : [...refineRoomLayout(moved.filter(o=>!o.manualPoint), structure),...moved.filter(o=>o.manualPoint)],
+    objects: isObject ? moved : [...refineRoomLayout(moved.filter(o=>!o.manualPoint&&!o.boxReading), structure),...moved.filter(o=>o.manualPoint||o.boxReading)],
   };
 }
 

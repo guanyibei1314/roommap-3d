@@ -546,6 +546,8 @@ export function CadViewport(props: Props) {
                 ? '演示数据'
                 : selected?.part
                   ? '参数设计'
+                  : selected?.boxReading
+                  ? selected.boxReading.check ? '双面测量 · 已复核' : '双面测量 · 未复核'
                   : selected?.edited
                     ? '已设尺寸'
                     : scan.structure.sizeSource === 'assumed'

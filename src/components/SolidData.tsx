@@ -86,7 +86,7 @@ export function SolidData({ scan, item, live, onClear, onApply }: Props) {
                   onChange={(e) => setEdit(edit.map((s, j) => (i === j ? e.target.value : s)))}
                 />
               ) : (
-                <b>{mm(n)}</b>
+                <b>{item?.boxReading ? Math.round(n*1000) : mm(n)}</b>
               )}
             </label>
           ))}
@@ -112,6 +112,7 @@ export function SolidData({ scan, item, live, onClear, onApply }: Props) {
           {item ? (
             <>
               {!kind && <span className="xyz">XYZ {item.position.map(mm).join(' / ')} mm</span>}
+              {item.boxReading && <span>双面测量 · {item.boxReading.check ? '复核偏差 '+item.boxReading.check.deviationPct.toFixed(1)+'%' : '未独立复核'}</span>}
               {confidence && <span>识别分 {Math.round(item.confidence * 100)}%</span>}
               {!!item.observations && <span>{item.observations} 次观测</span>}
               {!live && !item.manualPoint && (

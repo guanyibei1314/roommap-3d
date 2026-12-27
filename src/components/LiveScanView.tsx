@@ -1,6 +1,8 @@
 import {TrackingBoxes,ViewGuide,EvidenceData} from './LiveEvidence';
 import {coverageHint} from '../engine/liveProjection';
-import {ask} from '../experience';
+import {ask,feedback} from '../experience';
+import { BoxMeter, type BoxCapture } from './BoxMeter';
+import { validLensHeight } from '../engine/panGeometry';
 import {CadViewport} from './CadViewport';
 import {ProfileStudio} from './ProfileStudio';
 import {SolidData} from './SolidData';
@@ -14,6 +16,7 @@ import {
   Pause,
   Play,
   Radio,
+  Ruler,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -111,6 +114,8 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
   const [stats, setStats] = useState<ExtendedLiveStats>(INITIAL_STATS);
   const [enlarged,setEnlarged]=useState(false);
   const [largeModel,setLargeModel]=useState(false);
+  const [boxShot,setBoxShot]=useState<BoxCapture|null>(null);
+  const measuredHeight = validLensHeight(settings.lensHeightMm) ? settings.lensHeightMm : undefined;
   const [boxes,setBoxes]=useState(true);
   const [overlays, setOverlays] = useState<LiveVlmOverlayItem[]>([]);
   const [frameAspect, setFrameAspect] = useState(3 / 4);
@@ -215,6 +220,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
     setSelectedObjectId(null);
     setOverlays([]);
     setStats(INITIAL_STATS);
+    setBoxShot(null);
     setFinishing(null);
 
     const mapper = new LiveRoomMapper(settings, (update) => {
@@ -380,6 +386,40 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
   const aim=coverageHint(stats.coveredSectors??[],stats.yawDeg);
   if (!open) return null;
 
+  const adjustHeight = async () => {
+    const mapper=mapperRef.current;
+    setIsScanning(false);
+    const raw=await ask({title:'镜头离地高度（毫米）',
+      note:'量后置镜头中心到地面的垂直高度，整圈尽量保持等高。输入 0 恢复默认。'+(stats.frameCount?'修改后会重新开始扫描，当前未保存画面会清空。':''),
+      initial:measuredHeight?String(measuredHeight):'', action:stats.frameCount?'修改并重扫':'使用实测值'});
+    if(!mountedRef.current||mapper!==mapperRef.current)return;
+    const mm=Number(raw);
+    if(!raw?.trim() || mm===(measuredHeight??0)){setIsScanning(isScanning);return}
+    if(!validLensHeight(mm)){
+      if(mm!==0){feedback('请输入 400 到 2200 的整数，单位为毫米','error');setIsScanning(isScanning);return}
+    }
+    onUpdateSettings({...settings,lensHeightMm:mm||undefined});
+  };
+  const openBox = () => {
+    const mapper=mapperRef.current,source=videoRef.current;
+    if(!mapper||!source?.videoWidth||!source.videoHeight||source.readyState<2)return;
+    const time=performance.now()-TYPICAL_CAMERA_DELAY_MS;
+    const pose=mapper.boxPose(time);
+    if(!pose)return;
+    const canvas=document.createElement('canvas');
+    canvas.width=source.videoWidth;
+    canvas.height=source.videoHeight;
+    const ctx=canvas.getContext('2d');
+    if(!ctx)return;
+    ctx.drawImage(source,0,0);
+    const visible=mapper.previewOverlays(time);
+    const items=mapper.getCurrentScan().objects.filter(o=>!o.manualPoint && !o.part);
+    // Never silently replace the last recognised item after the user has panned away.
+    const selected=items.find(o=>o.id===locked?.id&&(o.boxReading||visible.some(b=>b.objectId===o.id)))?.id;
+    setBoxShot({pose,items,selected,resume:isScanning,width:canvas.width,height:canvas.height,pixels:()=>ctx.getImageData(0,0,canvas.width,canvas.height),image:canvas.toDataURL('image/png')});
+    setIsScanning(false);
+  };
+  const closeBox=()=>{setIsScanning(!!boxShot?.resume);setBoxShot(null)};
   const handleToggleScan = async () => {
     if (!isScanning) {
       await requestSensorPermissions();
@@ -494,6 +534,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
   })();
 
   const cameraHint = (() => {
+    if(activeItem?.boxReading)return '双面测量已锁定 · '+(activeItem.boxReading.check?'已用另一条边复核':'尚未独立复核');
     if(activeItem?.rawLabel==='geometry' && activeItem.surface)return '尺寸未标定 · 可在单件取形输入实测高度';
     if(walking)return cameraState==='sim'?'模拟画面仅旋转，请切换原地环拍':stats.trackingHint||'保持朝向，缓慢侧移 · 相对尺度';
     if (cameraState === 'sim') return '模拟画面 · 仅用于体验识别与实体拟合';
@@ -542,6 +583,7 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
           <span>采纳 {stats.frameCount} 帧</span><span>{stats.objectCount} 件</span>
           <span title={stats.vlmLastError||depthEngineLabel}>{engineStatus}</span>
           {!walking&&<span>覆盖 {Math.round(stats.coveragePct)}%</span>}
+          {activeMode==='room'&&cameraState==='ready'&&<button className="height-chip" onClick={adjustHeight} aria-label="设置镜头离地高度">{measuredHeight?'镜头高 '+measuredHeight+' mm':'设镜头高'}</button>}
           {activeMode==='room'&&<span className="range-state">{stats.depthModel.state==='loading'?'深度准备中':stats.depthEngine==='ai_depth'?'深度估算':walking||isTargetScan?'相对尺度':'平面估算'}</span>}
         </div>
         <div className="live-view-toggle" onClick={()=>{setEnlarged(false);setLargeModel(false)}}>
@@ -708,6 +750,14 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
         </div>
       )}
 
+      {boxShot&&<BoxMeter shot={boxShot} lensHeight={measuredHeight} cancel={closeBox} apply={(m,o)=>{
+        const mapper=mapperRef.current;
+        if(!mapper)return;
+        const id=mapper.storeBox(m,boxShot.pose,o);
+        setSelectedObjectId(id);
+        setLayoutMode('cad');setEnlarged(false);setLargeModel(false);
+        closeBox();
+      }}/>}
       {/* BOTTOM ACTION BAR */}
       <footer className="live-action-bar">
         <button
@@ -718,6 +768,8 @@ const LiveCapture: React.FC<LiveScanViewProps & {onProfile:()=>void}> = ({
           <span>{isScanning ? '暂停' : '继续'}</span>
         </button>
 
+        {activeMode==='room' && cameraState==='ready'&&
+         <button className="live-ctrl-btn open-meter" title="用两个面测量落地方体" disabled={!stats.frameCount||!!finishing} onClick={openBox}><Ruler size={15}/><span>量方体</span></button>}
         <button className="live-ctrl-btn" disabled={!!finishing} onClick={async()=>{if(await discard('重新开始扫描？','重新开始',true))handleReset()}} title="清空当前扫描重新开始" >
           <RotateCcw size={15} />
           <span>重置</span>

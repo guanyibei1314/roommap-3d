@@ -1,3 +1,4 @@
+import { boxPlacement, placeMeasured, type MeasuredBox, type BoxLock } from './boxMeasure';
 import {visibleObservations, observedSectors} from './liveProjection';
 import {takeMask} from '../spatial/hull.js';
 import {extractProfile,profileScan} from '../spatial/profile';
@@ -20,6 +21,7 @@ import { loadModel, modelStatus, runDepth, solveRoomInBackground, scanTargetInBa
 import { furnitureInFrame, fuseSightings, type RecognizedView } from './objectFusion';
 import { OrientationHistory } from './deviceOrientation';
 import {
+  lensHeight, validLensHeight,
   ViewAngleCalibrator,
   pickEvenIndices,
   recallViewScale,
@@ -49,6 +51,7 @@ import {
   UNKNOWN_CAMERA,
   correctedPose,
   largestYawGap,
+  partialDepth,
   metricDepthFromRoom,
   type DepthFrame,
   type RoomSolution,
@@ -77,7 +80,7 @@ const MAX_KEYFRAMES = 24;
 const MAX_TRAJECTORY = 240;
 const COVERAGE_BINS = 24; // 15° per bin across 360°
 const AI_FRAME_BINS = 48; // one stored depth frame per 7.5 deg of yaw
-const CAMERA_HEIGHT_M = 1.35;
+
 const CLOUD_REFRESH_MS = 480;
 
 /** One picture per 22.5 deg of heading (and per up/down band) is kept for recognition. */
@@ -213,6 +216,7 @@ export class LiveRoomMapper {
 
   private views: ViewSlot[] = [];
   private objects: FittedObject3D[] = [];
+  private boxLocks = new Map<string, BoxLock & {sources:Sighting[]}>();
   private preview?: {pose: CameraPose;aspect:number};
   private previewScale = 1;
   private exportedPath?: CameraPose[];
@@ -378,7 +382,7 @@ export class LiveRoomMapper {
       const pose: CameraPose = {
         frameIndex: this.acceptedFrames,
         timestamp: now / 1000,
-        position: tracked?.position??[this.posX, CAMERA_HEIGHT_M, this.posZ],
+        position: tracked?.position??[this.posX, lensHeight(this.settings.lensHeightMm), this.posZ],
         rotation:tracked?.rotation,
         yaw: this.yaw,
         pitch: this.pitch,
@@ -581,7 +585,7 @@ export class LiveRoomMapper {
     return {
       frameIndex: 0,
       timestamp: 0,
-      position: [this.posX, CAMERA_HEIGHT_M, this.posZ],
+      position: [this.posX, lensHeight(this.settings.lensHeightMm), this.posZ],
       yaw: this.yaw,
       pitch: this.pitch,
       fovDeg: 66,
@@ -686,6 +690,7 @@ export class LiveRoomMapper {
         Object.assign(s, sampleObjectColors(v.canvas, s.box, s.category));
       }
       v.reply = reply;
+      if(v.aiFrame) v.aiFrame.furniture=reply.sightings.map(s=>s.box);
       v.state = 'done';
       this.consecutiveFailures = 0;
       this.rebuildObjects();
@@ -754,6 +759,7 @@ export class LiveRoomMapper {
       if (gen !== this.generation) return;
       if (!result) throw new Error('深度结果无效');
       const frame: StoredAiFrame = { pose, aspect, inverseDepth: result.inverseDepth, width: w, height: h, rgba, frameIdx };
+      if(slot?.reply) frame.furniture=slot.reply.sightings.map(s=>s.box);
       if (this.isTargetScan) this.aiFrameCount++;
       else this.addAiFrame(frame);
       if (slot) {
@@ -788,7 +794,7 @@ export class LiveRoomMapper {
   }
 
   private fuseAiFrame(cloud: VoxelPointCloud, frame: StoredAiFrame, stride: number): void {
-    const metric = metricDepthFromRoom(frame, this.solution);
+    const metric = this.measured ? metricDepthFromRoom(frame, this.solution) : partialDepth(frame,this.previewScale);
     if (!metric) return;
     fuseDepthFrame(
       cloud,
@@ -844,14 +850,17 @@ export class LiveRoomMapper {
   }
 
   private toRecognizedView(v: ViewSlot): RecognizedView {
-    const base = { frameIdx: v.frameIdx, aspect: v.aspect, sightings: v.reply?.sightings ?? [] };
+    const base = {
+      frameIdx: v.frameIdx, aspect: v.aspect, sightings: v.reply?.sightings ?? [],
+      knownLensHeight: this.isPan && validLensHeight(this.settings.lensHeightMm),
+    };
     if(!this.isPan)return {...base,pose:v.pose,depth:{...v.planarDepth,isMeasured:true}};
-    const metric = v.aiFrame && metricDepthFromRoom(v.aiFrame, this.solution);
+    const metric = v.aiFrame && (this.measured ? metricDepthFromRoom(v.aiFrame, this.solution) : partialDepth(v.aiFrame, this.previewScale));
     if (metric) {
       const { width, height } = v.aiFrame!;
       return { ...base, pose: metric.pose, depth: { map: metric.depth, width, height, isMeasured: true } };
     }
-    const pose = correctedPose(v.pose, this.solution);
+    const pose = correctedPose(v.pose, this.measured ? this.solution : {...this.solution,viewScale:this.previewScale});
     // Planar depth describes the default room only
     return { ...base, pose, depth: this.measured ? null : { ...v.planarDepth, isMeasured: false } };
   }
@@ -901,6 +910,35 @@ export class LiveRoomMapper {
     }
   }
 
+  /** Capture the orientation belonging to a frozen picture, never the pose after annotation. */
+  public boxPose(timestamp:number):CameraPose | undefined {
+    if(!this.isPan || this.isTargetScan || !this.preview)return;
+    const pose=this.preview.pose;
+    const sensor=this.orientation.at(timestamp);
+    if(sensor?.yaw==null || this.yawOrigin===null) return pose;
+    const yaw=wrapAngle(sensor.yaw-this.yawOrigin);
+    return {...pose,yaw,pitch:sensor.pitch,position:[-.16*Math.sin(yaw),pose.position[1],-.16*Math.cos(yaw)]};
+  }
+
+  public storeBox(m:MeasuredBox,pose:CameraPose,item?:FittedObject3D) {
+    if(!this.isPan||this.isTargetScan||this.finishing)throw Error('请在原地环拍中测量');
+    if(m.reading.check&&Math.abs(m.reading.check.deviationPct)>5)throw Error('复核偏差超过 5%，请重新标点');
+    const id=item?.id??('box-'+this.boxLocks.size+'-'+Date.now());
+    const sources=this.views.flatMap(v=>(v.reply?.sightings??[]).filter(s=>this.links.get(s)===id));
+    const object:FittedObject3D={
+      id, name:item?.name??('方体 '+(this.boxLocks.size+1)),category:item?.category??'object',
+      rawLabel:'box-measurement',frameFirstSeen:item?.frameFirstSeen??pose.frameIndex,
+      confidence:0,position:[0,0,0],rotationY:0,size:m.size,supportSurface:'floor',
+      distanceM:Math.hypot(...m.horizontal),observations:item?.observations??1,
+      thumbnailUrl:item?.thumbnailUrl,primaryColor:item?.primaryColor,accentColor:item?.accentColor,
+      boxReading:m.reading,
+    };
+    this.boxLocks.set(id,{object,anchor:boxPlacement(m,pose),sources});
+    this.rebuildObjects();
+    this.emitUpdate();
+    return id;
+  }
+
   private rebuildObjects(): void {
     if (this.isTargetScan) return;
     const views = this.views.filter((v) => v.reply).map((v) => this.toRecognizedView(v));
@@ -922,6 +960,14 @@ export class LiveRoomMapper {
       const k=obj.size[1]/shape.size[1];
       obj.size=[shape.size[0]*k,obj.size[1],shape.size[2]*k];
       obj.rotationY=view.pose.yaw-this.solution.box.rotation;
+    }
+    // Re-run the room transform, not the dimension fit, when a depth result or
+    // late recognition changes the room frame or cluster identifiers.
+    for(const [id,lock] of this.boxLocks){
+      const aliases=new Set([id,...lock.sources.map(s=>this.links.get(s)).filter((v):v is string=>!!v)]);
+      this.objects=this.objects.filter(o=>!aliases.has(o.id));
+      for(const v of views)for(const s of v.sightings)if(aliases.has(this.links.get(s)??''))this.links.set(s,id);
+      this.objects.push(placeMeasured(lock,this.solution.box));
     }
   }
 
@@ -1006,7 +1052,7 @@ export class LiveRoomMapper {
         ...p,
         position: [
           clamp(x * cos - z * sin - (box.minX + box.maxX) / 2, -limX, limX),
-          clamp(y, 0.95, 1.75),
+          y,
           clamp(x * sin + z * cos - (box.minZ + box.maxZ) / 2, -limZ, limZ),
         ],
         yaw: p.yaw - box.rotation,
@@ -1153,12 +1199,12 @@ export class LiveRoomMapper {
     if (this.isTargetScan) return result;
     const {box}=this.solution;
     const patches=this.isPan ? this.sortedAiFrames().flatMap(frame=>{
-      const metric=metricDepthFromRoom(frame,this.solution);
+      const metric=this.measured ? metricDepthFromRoom(frame,this.solution) : partialDepth(frame,this.previewScale);
       return metric?[{...frame,pose:metric.pose,depthMap:metric.depth}]:[];
     }):this.walkFrames;
     result.surfaces=buildSurfaces(patches,this.structure,box.rotation,(box.minX+box.maxX)/2,(box.minZ+box.maxZ)/2);
     // Saving a partial sweep must not bring back walls via a model's size guess.
-    if (this.visitedBins.size < COVERAGE_BINS) return result;
+    if (this.boxLocks.size || this.aiFrameCount || this.visitedBins.size < COVERAGE_BINS) return result;
     return applyVlmRoomHint(result, averageRoomHint(replies.map((r) => r.roomHint)));
   }
 
@@ -1192,6 +1238,7 @@ export class LiveRoomMapper {
     this.views = [];
     this.objects = [];
     this.preview=undefined;
+    this.boxLocks.clear();
     this.exportedPath=undefined;
     this.previewScale=recallViewScale()?.scale??1;
     this.recognitionInFlight = 0;

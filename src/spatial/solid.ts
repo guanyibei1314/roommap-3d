@@ -8,6 +8,7 @@ export const mm = (n: number) => String(+(n * 1000).toFixed(2));
 export function sourceLabel(obj: FittedObject3D, scan: RoomScanResult) {
   if (obj.part) return '参数设计';
   if (obj.manualPoint) return '手动定位';
+  if (obj.boxReading) return '双面测量';
   if (obj.edited) return '手动设定';
   if (obj.rawLabel === 'revolve') return '旋转拟合';
   if (obj.rawLabel === 'extrude') return '轮廓拉伸';
@@ -33,7 +34,7 @@ export function setDimensions(scan: RoomScanResult, id: string, mmValues: number
     ...next,
     scaleReport: undefined,
     objects: next.objects.map((o) =>
-      o.id === id ? { ...o, edited: true, size: [width, height, depth] as [number, number, number] } : o,
+      o.id === id ? { ...o, edited: true, boxReading:undefined, size: [width, height, depth] as [number, number, number] } : o,
     ),
   };
 }
@@ -56,7 +57,7 @@ export function makeSolid(o: FittedObject3D) {
   });
   const outer = group;
   outer.name = o.name;
-  outer.userData = { objectId: o.id, source: 'parametric' };
+  outer.userData = { objectId: o.id, source: o.boxReading?'measured-box':'parametric', boxReading:o.boxReading };
   outer.position.fromArray(o.position);
   outer.rotation.y = o.rotationY;
   if (!box.isEmpty()) {
